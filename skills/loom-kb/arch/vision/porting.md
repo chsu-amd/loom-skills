@@ -118,7 +118,8 @@ chat request ──► control.loom (text)                       image component
 6. **Text side**: `add_vision.MARKERS[family]`; positions (normal, or M-RoPE: `MROPE_FAMILIES`); raw-row
    scaling rules in `gen_llm.py` (`FEATURE_PICK`, `EMBED_PRE`). Not supported yet: bidirectional
    attention over image tokens (llama.cpp `use_non_causal`: Gemma 3, Gemma 4 above E4B), several images
-   in one encoder run, video, audio.
+   in one encoder run, audio, video outside a Qwen3-VL checkpoint (`encoder.two_planes`: one image run
+   per frame pair, each after its `<T.T seconds>` text, as transformers' Qwen3VLProcessor lays a clip out).
 7. **Gate**: `gates.sh` (vision gate) or `vision_golden.py record` with `MMPROJ=` llama-server, then
    `compare`. Equal prompt tokens first; a mismatch is the size rule, the markers or the chat rendering.
 
