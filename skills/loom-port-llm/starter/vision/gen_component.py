@@ -7,7 +7,9 @@ display_h, orientation, pixel_offset, pixel_length, pixel_format (3 RGB8 | 4 RGB
 [processed width, processed height] (8 bytes, written by the chat program's vision_content).
 prepare_batch prepends a 64-byte device header [src_w, src_h, channels, pixel byte offset, dst_w, dst_h]
 to the packed cohort (one image per run). EXIF orientation is ignored and alpha dropped, like
-llama.cpp's stb_image RGB load."""
+llama.cpp's stb_image RGB load.
+Two planes (encoder.two_planes: a video's frame pair, one run per pair): the header continues with
+[second plane's pixel byte offset, second plane's channels]; a one-plane request names its plane twice."""
 import encoder as EN
 import gen_vision as G
 
@@ -16,16 +18,17 @@ def hexs(s):
     return s.encode().hex()
 
 
-def resize_kernels(filt):
-    """Header-driven passes: the source size comes from the device header, the processed size is static."""
+def resize_kernels(filt, planes2=False):
+    """Header-driven passes: the source size comes from the device header, the processed size is static.
+    planes2: a third kernel, the horizontal pass over the header's second plane (channels hdr[7], pixel offset hdr[6])."""
     out = []
-    for axis in ("h", "v"):
-        name = f"v_resize_{filt}_{axis}_hdr"
+    for axis, second in (("h", False), ("v", False)) + ((("h", True),) if planes2 else ()):
+        name = f"v_resize_{filt}_{axis}_hdr" + ("2" if second else "")
         if axis == "h":   # [src_h, src_w, cin] (payload @ pixel offset) -> [src_h, dst_w, 3]
-            dims = '''  %in_w32 = view.load %hv[0] : view<16xi32> -> i32
+            dims = f'''  %in_w32 = view.load %hv[0] : view<16xi32> -> i32
   %rows32 = view.load %hv[1] : view<16xi32> -> i32
-  %cin32 = view.load %hv[2] : view<16xi32> -> i32
-  %pix32 = view.load %hv[3] : view<16xi32> -> i32'''
+  %cin32 = view.load %hv[{7 if second else 2}] : view<16xi32> -> i32
+  %pix32 = view.load %hv[{6 if second else 3}] : view<16xi32> -> i32'''
             count = "%rows_i * %out_n"
         else:             # [src_h, dst_w, 3] -> [dst_h, dst_w, 3]
             dims = '''  %in_w32 = view.load %hv[1] : view<16xi32> -> i32
@@ -251,7 +254,8 @@ def encoder_program(c, max_side=4096):
     """vision_encode(weights, input, output): config @vision.height / @vision.width = processed size."""
     p = EN.build(c)
     kernels = dict(p.kernels)
-    rk = resize_kernels(FILTER[c["family"]])
+    planes2 = EN.two_planes(c)
+    rk = resize_kernels(FILTER[c["family"]], planes2)
     for n, s in rk:
         kernels[n] = s
     ck = copy_kernel(); kernels[ck[0]] = ck[1]
@@ -319,6 +323,11 @@ command.def public @vision_encode() launch(%weights: buffer, %input: buffer, %ou
   %pixf = buffer.alloca<global> align(256) %pixf_size : buffer
   kernel.launch @{rk[0][0]}[%img_w, %max_rows](%img_w, %max_rows, %input, %wide) : [index, index](index, index, buffer, buffer)
   kernel.launch @{rk[1][0]}[%img_h, %img_w](%img_h, %img_w, %input, %wide, %pix) : [index, index](index, index, buffer, buffer, buffer)''')
+        if planes2:   # the second plane through the same passes (wide is free again once pix is written)
+            L.append(f'''  %pix2 = buffer.alloca<global> align(256) %pix_size : buffer
+  %pixf2 = buffer.alloca<global> align(256) %pixf_size : buffer
+  kernel.launch @{rk[2][0]}[%img_w, %max_rows](%img_w, %max_rows, %input, %wide) : [index, index](index, index, buffer, buffer)
+  kernel.launch @{rk[1][0]}[%img_h, %img_w](%img_h, %img_w, %input, %wide, %pix2) : [index, index](index, index, buffer, buffer, buffer)''')
     # weights
     wdecl = {}
     for _, grid, args in p.ops:
@@ -490,6 +499,36 @@ def control_program(c, out_dim, max_rows, scratch_bytes, budget=0):
   %gh = scalar.divui %dst_h, %pf : i32
   %expect = scalar.muli %gw, %gh : i32'''
     TAG = TAG_HW if c.get("family") != EN.MINICPM else TAG_MCV
+    planes2 = EN.two_planes(c)
+    # two planes (a video's frame pair): the second plane record follows the first; one plane is its own second plane
+    plane2_decl = f'global.rodata.def @vision_bad_planes = bytes("{hexs("an image run takes one plane, or two planes of one size")}")\n' if planes2 else ""
+    plane2_load = '''  %count32 = view.load %header[1] : view<8xi32> -> i32
+  %one_p = scalar.constant 1 : i32
+  %two_p = scalar.constant 2 : i32
+  %single = scalar.cmpi eq, %count32, %one_p : i32
+  %pair = scalar.cmpi eq, %count32, %two_p : i32
+  %record_bytes = index.constant 48 : offset
+  %po_next = index.add %po, %record_bytes : offset
+  %po2 = scf.select %pair, %po_next, %po : offset
+  %plane2 = buffer.view %packed[%po2] : buffer -> view<12xi32>
+  %src_w2 = view.load %plane2[1] : view<12xi32> -> i32
+  %src_h2 = view.load %plane2[2] : view<12xi32> -> i32
+  %pix_rel2 = view.load %plane2[6] : view<12xi32> -> i32
+  %channels2 = view.load %plane2[8] : view<12xi32> -> i32
+  %counted = scalar.ori %single, %pair : i1
+  %same_w = scalar.cmpi eq, %src_w, %src_w2 : i32
+  %same_h = scalar.cmpi eq, %src_h, %src_h2 : i32
+  %same = scalar.andi %same_w, %same_h : i1
+  %planes_ok = scalar.andi %counted, %same : i1
+  %planes_ok32 = scalar.extui %planes_ok : i1 to i32
+  %bad_planes = global.load @vision_bad_planes : buffer
+  func.call @require(%planes_ok32, %bad_planes) : (i32, buffer)
+''' if planes2 else ""
+    plane2_store = '''  %pix1 = scalar.addi %pix_rel2, %source32 : i32
+  %pix_abs2 = scalar.addi %pix1, %sixty4 : i32
+  view.store %pix_abs2, %hdr[6] : i32, view<16xi32>
+  view.store %channels2, %hdr[7] : i32, view<16xi32>
+''' if planes2 else ""
     return f'''// Image component control (generated by gen_component.py).
 type.decl import("finite", "batch") @FiniteBatch
 func.decl import("finite", "batch_pack") @finite_batch_pack(%batch: ptr<@FiniteBatch>) -> (buffer, buffer)
@@ -498,7 +537,7 @@ func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
 func.decl import("runner") @execute_2(%stage: i32, %input: hal.buffer, %output: hal.buffer) -> (i64)
 func.decl @vision_stage({stage_decl(c)}) -> (i32)
 global.rodata.def @vision_bad_rows = bytes("{hexs("image row count does not match the processed size")}")
-
+{plane2_decl}
 // Memory: private = largest packet + encoder scratch at the largest size; retained = output rows.
 func.def public @vision_forecast_memory(%state: buffer, %ranges: buffer, %descriptors: buffer) -> (i64, i64, i64) {{
   %origin = index.constant 0 : offset
@@ -569,7 +608,7 @@ func.def public @text_image_prepare_batch_v1(%state: buffer, %tags: buffer, %bat
   %src_h = view.load %plane[2] : view<12xi32> -> i32
   %pix_rel = view.load %plane[6] : view<12xi32> -> i32
   %channels = view.load %plane[8] : view<12xi32> -> i32
-  // rows check: the chat program declared rows from the same size rule
+{plane2_load}  // rows check: the chat program declared rows from the same size rule
 {rows_rule}
   %ok = scalar.cmpi eq, %expect, %rows32 : i32
   %ok32 = scalar.extui %ok : i1 to i32
@@ -594,7 +633,7 @@ func.def public @text_image_prepare_batch_v1(%state: buffer, %tags: buffer, %bat
   view.store %pix_abs, %hdr[3] : i32, view<16xi32>
   view.store %dst_w, %hdr[4] : i32, view<16xi32>
   view.store %dst_h, %hdr[5] : i32, view<16xi32>
-  // plan: [output bytes, result bytes, 1 request, rows] [first row, rows, 0] then [byte offset, width] per row
+{plane2_store}  // plan: [output bytes, result bytes, 1 request, rows] [first row, rows, 0] then [byte offset, width] per row
   %rows64 = scalar.extui %rows32 : i32 to i64
   %rb = scalar.assume %rows64 [range(%rows64, 1, {max_rows})] : i64
   %rows = index.cast %rb : i64 to index

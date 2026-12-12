@@ -120,17 +120,19 @@ def bilinear_ac(grid, oh, ow):
     g = grid
     return ((g[y0][:, x0] * (1 - fx) + g[y0][:, x1] * fx) * (1 - fy) + (g[y1][:, x0] * (1 - fx) + g[y1][:, x1] * fx) * fy).astype(np.float32)
 
-def qwen_vl(W, KV, img, normalized=False):
+def qwen_vl(W, KV, img, normalized=False, img2=None):
     """Qwen3-VL / Qwen3.5 / Qwen2.5-VL ViT. img: float32 [H, W, 3]; normalized=False applies (x - mean) / std as the
     preprocessor does. From the tensors and metadata: fused or separate qkv, LayerNorm or RMSNorm, learned position grid
-    or none, gated (SiLU) or plain FFN, window attention (n_wa_pattern), DeepStack mergers."""
+    or none, gated (SiLU) or plain FFN, window attention (n_wa_pattern), DeepStack mergers.
+    img2: the second frame of a video's frame pair (the patch embedding's second temporal tap); None is a still image."""
     P = KV["clip.vision.patch_size"]; E = KV["clip.vision.embedding_length"]; NH = KV["clip.vision.attention.head_count"]
     eps = KV.get("clip.vision.attention.layer_norm_epsilon", 1e-6); D = E // NH; m = KV.get("clip.vision.spatial_merge_size", 2)
-    x = img if normalized else (img - np.array(KV["clip.vision.image_mean"], np.float32)) / np.array(KV["clip.vision.image_std"], np.float32)
-    Hh, Ww = x.shape[0] // P, x.shape[1] // P
-    patches = x.reshape(Hh, P, Ww, P, 3).transpose(0, 2, 4, 1, 3).reshape(Hh, Ww, 3 * P * P)
-    pw = W["v.patch_embd.weight"].reshape(E, -1) + W["v.patch_embd.weight.1"].reshape(E, -1)
-    h = patches @ pw.T + W.get("v.patch_embd.bias", 0)                # [Hh, Ww, E]
+    def patches_of(im):
+        x = im if normalized else (im - np.array(KV["clip.vision.image_mean"], np.float32)) / np.array(KV["clip.vision.image_std"], np.float32)
+        return x.reshape(x.shape[0] // P, P, x.shape[1] // P, P, 3).transpose(0, 2, 4, 1, 3).reshape(x.shape[0] // P, x.shape[1] // P, 3 * P * P)
+    patches = patches_of(img); Hh, Ww = patches.shape[:2]
+    h = patches @ W["v.patch_embd.weight"].reshape(E, -1).T + patches_of(img if img2 is None else img2) @ W["v.patch_embd.weight.1"].reshape(E, -1).T \
+        + W.get("v.patch_embd.bias", 0)                                # [Hh, Ww, E]
     if "v.position_embd.weight" in W:
         n = int(round(math.sqrt(W["v.position_embd.weight"].shape[0])))
         h = h + bilinear_ac(W["v.position_embd.weight"].reshape(n, n, E), Hh, Ww)

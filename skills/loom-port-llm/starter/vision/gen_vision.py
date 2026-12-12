@@ -744,14 +744,17 @@ def _wload(fmt, view, idx, out):
     {out} = scalar.extf {out}_h : {fmt} to f32'''
 
 # ---- patch embedding: y[t, e] = sum_k w[e, k] * patch_t[k] (+ w2) (+ b); k = (c, ky, kx) ----
-def patch_embed(P, E, fmt, order, dual=False, bias=False, layout="gguf"):
+def patch_embed(P, E, fmt, order, dual=False, bias=False, layout="gguf", planes2=False):
     """layout "hf3d": one weight tensor [E, 3, 2, P, P] holding both temporal taps (a checkpoint's conv3d weight); the sum of the
-    two taps is applied to the patch (a still image repeats its frame), i.e. dual with no second tensor."""
+    two taps is applied to the patch (a still image repeats its frame), i.e. dual with no second tensor.
+    planes2 (hf3d): a second pixel plane %pix2 after %pix, tap 0 on %pix and tap 1 on %pix2 (a video's frame pair; a still
+    image binds the same pixels twice)."""
     K = 3 * P * P; KP = (K + 255) // 256 * 256
     hf3d = layout == "hf3d"
     assert not hf3d or dual, "hf3d is the two-tap kernel"
-    name = f"v_patch_{P}_{E}_{fmt}_{order}" + ("_dual" if dual else "") + ("_hf3d" if hf3d else "") + ("_bias" if bias else "")
-    wargs = ", %w: buffer" + (", %w2: buffer" if dual and not hf3d else "") + (", %b: buffer" if bias else "")
+    assert hf3d or not planes2, "two planes need both taps (hf3d)"
+    name = f"v_patch_{P}_{E}_{fmt}_{order}" + ("_dual" if dual else "") + ("_hf3d" if hf3d else "") + ("_2p" if planes2 else "") + ("_bias" if bias else "")
+    wargs = (", %pix2: buffer" if planes2 else "") + ", %w: buffer" + (", %w2: buffer" if dual and not hf3d else "") + (", %b: buffer" if bias else "")
     lines = [T('''kernel.def export("$NAME") @$NAME(%tokens: index) {
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
@@ -782,12 +785,12 @@ def patch_embed(P, E, fmt, order, dual=False, bias=False, layout="gguf"):
   %rows_px = index.mul %tokens, %c1 : index
   %pix_n = index.constant 268435456 : index
   %pv = buffer.view %pix[%zero] : buffer -> view<[%pix_n]xf32>
-  %y0 = index.mul %py, %cP : index
+$STAGE2  %y0 = index.mul %py, %cP : index
   %x0 = index.mul %px, %cP : index
   scf.for %i = [%lane to %cKP step %c256] {
     %bi = index.assume %i [lt(%i, %cKP)] : index
     %inside = index.cmp ult, %i, %cK : index
-    %v = scf.if %inside -> (f32) {
+    %v$V2 = scf.if %inside -> ($F2) {
       %ch = index.div %i, %cPP : index
       %r = index.rem %i, %cPP : index
       %ky = index.div %r, %cP : index
@@ -799,15 +802,21 @@ def patch_embed(P, E, fmt, order, dual=False, bias=False, layout="gguf"):
       %el = index.madd %pixel, %c3, %ch : index
       %bel = index.assume %el [lt(%el, %pix_n)] : index
       %pval = view.load %pv[%bel] : view<[%pix_n]xf32> -> f32
-      scf.yield %pval : f32
+$LOAD2      scf.yield %pval$PVAL2 : $F2
     } else {
-      scf.yield %zf : f32
+      scf.yield %zf$ZF2 : $F2
     }
     view.store %v, %sv[%bi] : f32, view<$KPxf32>
-  }
+$STORE2  }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %wn = index.constant $WN : index
-  %wv = buffer.view %w[%zero] : buffer -> view<[%wn]x$WT>''', KB=KP * 4, KP=KP, WN=E * K, WT=fmt)]
+  %wv = buffer.view %w[%zero] : buffer -> view<[%wn]x$WT>''', KB=KP * 4, KP=KP, WN=E * K, WT=fmt,
+               # the second plane's patch, staged beside the first
+               STAGE2=T("  %stage2 = buffer.alloca<workgroup> align(16) %stage_bytes : buffer\n  %sv2 = buffer.view %stage2[%zero] : buffer -> view<$KPxf32>\n"
+                        "  %pv2 = buffer.view %pix2[%zero] : buffer -> view<[%pix_n]xf32>\n", KP=KP) if planes2 else "",
+               V2=", %v2" if planes2 else "", F2="f32, f32" if planes2 else "f32", PVAL2=", %pval2" if planes2 else "", ZF2=", %zf" if planes2 else "",
+               LOAD2="      %pval2 = view.load %pv2[%bel] : view<[%pix_n]xf32> -> f32\n" if planes2 else "",
+               STORE2=T("    view.store %v2, %sv2[%bi] : f32, view<$KPxf32>\n", KP=KP) if planes2 else "")]
     if hf3d:   # the file holds [E, 3, 2, P, P]: tap t of weight (e, c, r) is at ((e * 3 + c) * 2 + t) * PP + r
         lines.append(T("  %wn2 = index.constant $WN2 : index\n  %wvh = buffer.view %w[%zero] : buffer -> view<[%wn2]x$WT>\n  %cK2 = index.constant $K2 : index",
                        WN2=2 * E * K, WT=fmt, K2=2 * K))
@@ -830,7 +839,10 @@ def patch_embed(P, E, fmt, order, dual=False, bias=False, layout="gguf"):
       %bwi1 = index.assume %wi1 [lt(%wi1, %wn2)] : index'''))
         lines.append(_wload(fmt, "%wvh", "%bwi0", "%wk").replace("[%wn]", "[%wn2]"))
         lines.append(_wload(fmt, "%wvh", "%bwi1", "%wk2").replace("[%wn]", "[%wn2]"))
-        lines.append("    %wks = scalar.addf %wk, %wk2 : f32")
+        if planes2:   # tap 0 on the first plane, tap 1 on the second
+            lines.append(T("      %xk2 = view.load %sv2[%bk] : view<$KPxf32> -> f32\n      %a1 = scalar.fmaf %wk, %xk, %a : f32", KP=KP))
+        else:
+            lines.append("    %wks = scalar.addf %wk, %wk2 : f32")
     else:
         lines.append("      %bwi = index.assume %wi [lt(%wi, %wn)] : index")
         lines.append(_wload(fmt, "%wv", "%bwi", "%wk"))
@@ -839,7 +851,7 @@ def patch_embed(P, E, fmt, order, dual=False, bias=False, layout="gguf"):
             lines.append("    %wks = scalar.addf %wk, %wk2 : f32")
         else:
             lines.append("    %wks = scalar.addf %wk, %zf : f32")
-    lines.append('''      %na = scalar.fmaf %wks, %xk, %a : f32
+    lines.append(("      %na = scalar.fmaf %wk2, %xk2, %a1 : f32" if planes2 else "      %na = scalar.fmaf %wks, %xk, %a : f32") + '''
       scf.yield %na : f32
     }''')
     if bias:
@@ -855,17 +867,19 @@ def patch_embed(P, E, fmt, order, dual=False, bias=False, layout="gguf"):
 ''', E=E))
     return name, "\n".join(lines)
 
-def patch_im2col(P, order):
+def patch_im2col(P, order, planes2=False):
     """The patch embedding as a GEMM operand: x16[t, k] = f16 pixel k = (c, ky, kx) of patch t (the weight's [E, 3, P, P]
     order), scales[t] = (1, 1); rows t >= T (up to the padded Tp the grid covers) are zero with scales (0, 0). The WMMA GEMM
-    (gemm, K = 3 P^2) then replaces patch_embed's scalar dot loop (granite4_vision, 5 tiles: 52 ms on patch_embed)."""
-    K = 3 * P * P
-    name = f"v_im2col_{P}_{order}"
+    (gemm, K = 3 P^2) then replaces patch_embed's scalar dot loop (granite4_vision, 5 tiles: 52 ms on patch_embed).
+    planes2: k = (c, tap, ky, kx) with tap 0 from %pix and tap 1 from %pix2, a checkpoint's conv3d weight [E, 3, 2, P, P]
+    as stored (K = 6 P^2; patch_embed's hf3d layout with two planes)."""
+    K = 3 * P * P * (2 if planes2 else 1)
+    name = f"v_im2col_{P}_{order}" + ("_2p" if planes2 else "")
     return name, T('''kernel.def export("$NAME") @$NAME(%rows: index) {
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
   kernel.launch.config workgroups(%rows, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
-} launch(%rows_arg: index, %tokens_arg: index, %gw_arg: index, %img_w_arg: index, %pix: buffer, %x16: buffer, %scales: buffer) {
+} launch(%rows_arg: index, %tokens_arg: index, %gw_arg: index, %img_w_arg: index, %pix: buffer$PIX2, %x16: buffer, %scales: buffer) {
   %rows = index.assume %rows_arg [range(%rows_arg, 1, $MAXROWS)] : index
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, $MAXROWS)] : index
   %gw = index.assume %gw_arg [range(%gw_arg, 1, 1024)] : index
@@ -891,14 +905,13 @@ def patch_im2col(P, order):
 $ORDER
   %pix_n = index.constant 268435456 : index
   %pv = buffer.view %pix[%zero] : buffer -> view<[%pix_n]xf32>
-  %xv = buffer.view %x16[%zero] : buffer -> view<[%rows]x$Kxf16>
+$VIEW2  %xv = buffer.view %x16[%zero] : buffer -> view<[%rows]x$Kxf16>
   %y0 = index.mul %py, %cP : index
   %x0 = index.mul %px, %cP : index
   scf.for %i = [%lane to %cK step %c256] {
     %bi = index.assume %i [lt(%i, %cK)] : index
     %v = scf.if %live -> (f32) {
-      %ch = index.div %bi, %cPP : index
-      %rr = index.rem %bi, %cPP : index
+$CH      %rr = index.rem %bi, %cPP : index
       %ky = index.div %rr, %cP : index
       %kx = index.rem %rr, %cP : index
       %yy = index.add %y0, %ky : index
@@ -907,8 +920,7 @@ $ORDER
       %pixel = index.add %rowpix, %xx : index
       %el = index.madd %pixel, %c3, %ch : index
       %bel = index.assume %el [lt(%el, %pix_n)] : index
-      %pval = view.load %pv[%bel] : view<[%pix_n]xf32> -> f32
-      scf.yield %pval : f32
+$LOAD      scf.yield %pval : f32
     } else {
       scf.yield %zf : f32
     }
@@ -924,7 +936,14 @@ $ORDER
   }
   kernel.return
 }
-''', NAME=name, MAXROWS=MAXROWS, P=P, PP=P * P, K=K, ORDER=order_code(order))
+''', NAME=name, MAXROWS=MAXROWS, P=P, PP=P * P, K=K, ORDER=order_code(order),
+        PIX2=", %pix2: buffer" if planes2 else "",
+        VIEW2="  %pv2 = buffer.view %pix2[%zero] : buffer -> view<[%pix_n]xf32>\n  %c2 = index.constant 2 : index\n" if planes2 else "",
+        CH=("      %ct = index.div %bi, %cPP : index\n      %ch = index.div %ct, %c2 : index\n      %tap = index.rem %ct, %c2 : index\n"
+            "      %second = index.cmp eq, %tap, %c1 : index\n") if planes2 else "      %ch = index.div %bi, %cPP : index\n",
+        LOAD=("      %pval0 = view.load %pv[%bel] : view<[%pix_n]xf32> -> f32\n      %pval1 = view.load %pv2[%bel] : view<[%pix_n]xf32> -> f32\n"
+              "      %pval = scf.select %second, %pval1, %pval0 : f32\n") if planes2
+        else "      %pval = view.load %pv[%bel] : view<[%pix_n]xf32> -> f32\n")
 
 # ---- pixel normalization: f32 [n] = (u8 / 255 - mean[c]) / std[c] * gain + shift (per family) ----
 def pixels(mean, std, scale2=False):

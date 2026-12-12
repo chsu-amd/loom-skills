@@ -47,6 +47,10 @@ raw = st_load.raw_weights([path], vis) if ST else {t.name: np.array(t.data).resh
 cs = V.Case("t_encoder_" + c["family"].replace("-", "_"), d)
 bufs = {n: cs.out((sz,), "f16" if n == "x16" else "f32") for n, sz in EN.buffers(c, T, M).items()}
 bufs["pix"] = cs.arr(img.reshape(-1)); bufs["pixf"] = cs.out((H * Wd * 3,))
+PAIR = EN.two_planes(c)   # a video's frame pair: the second frame is the first one moved and dimmed
+if PAIR:
+    img2 = (np.roll(img, (3, 5), (0, 1)) * 0.8).astype(np.uint8)
+    bufs["pix2"] = cs.arr(img2.reshape(-1)); bufs["pixf2"] = cs.out((H * Wd * 3,))
 if ANY:
     bufs["final"] = cs.out((ROWS * c["out_row"],))
 wts = {}; lits = {}
@@ -67,6 +71,8 @@ if MCV:
     ref = R.minicpmv4_7(W_, KV, [t.astype(np.float32) / 255.0 for t in tiles], suffixes=R.mcv_suffixes(gx, gy)).astype(np.float32)
 elif ANY:
     ref = R.granite4_vision(W_, KV, pre, grid=geo["grid"], unpad=geo["unpad"]).astype(np.float32)
+elif PAIR:
+    ref = R.qwen_vl(W_, KV, pre, img2=img2.astype(np.float32) / 255.0).astype(np.float32)
 else:
     ref = {"gemma4v": R.gemma4v, "muse-glimmer": R.muse_glimmer}.get(c["family"], R.qwen_vl)(W_, KV, pre).astype(np.float32)
 np.save(os.path.join(d, "ref.npy"), ref)
