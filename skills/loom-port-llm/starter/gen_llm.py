@@ -6081,6 +6081,76 @@ def propose_penalize_wiring(program, n, split, base):
 
 from gen_gemm import HELPER as GEMM_HELPER   # noqa: E402  formats without a 128/256-row kernel of their own
 GEMM_M256 = os.environ.get("GEMM_M256", "1") not in ("", "0", "false", "no")
+# GEMM_BF16_F16 (choice prefill.gemm.bf16_f16): the prefill GEMMs of a BF16 matrix read an F16 copy made at load (weight policy
+# key "<key>#f16", g_prep_bf16_f16) through the F16 kernels, so the tile loop loads the F16 values instead of converting
+# bf16 -> f32 -> f16 at every tile visit. The copy holds what that conversion yields (the same vector.fptrunc), so the GEMM
+# multiplies the same values; the decode matvecs keep the checkpoint's BF16 bytes. Costs the copies' device memory (the
+# matrices' bytes once more) and needs the 128/256-row F16 kernels (GEMM_F16_NATIVE=1).
+# The copy and the BF16 bytes are two parameters, and every stage of a root has to place the same parameters: a prefill stage
+# launches no matvec and a decode stage no GEMM, so f16_copy_params() launches g_keep_params_<n> on whichever a stage would drop.
+# GEMM_BF16_F16=all: the decode matvecs read the copy as well (F16 matvec kernels; the BF16 bytes are not placed at all),
+# which changes the weights decode multiplies by wherever a BF16 value is not an F16 value.
+_BF16_F16 = os.environ.get("GEMM_BF16_F16", "").strip().lower()
+GEMM_BF16_F16 = _BF16_F16 not in ("", "0", "false", "no", "off")
+GEMM_BF16_F16_ALL = _BF16_F16 == "all"
+KEEP_PARAMS = int(os.environ.get("GEMM_KEEP_PARAMS", "64"))   # parameters per g_keep_params launch
+
+
+def gemm_fmt(fmt):
+    """The format the prefill GEMM kernels of a `fmt` matrix read (GEMM_BF16_F16: the load-time F16 copy of a BF16 matrix)."""
+    return "f16" if GEMM_BF16_F16 and fmt == "bf16" else fmt
+
+
+def f16_copy_params(text):
+    """GEMM_BF16_F16: linear() passes the GEMM launches of a BF16 matrix %w its F16 copy %w_f16c; declare each one beside %w
+    (same command program, key "<name>#f16"). Returns (text, {internal tensor name: bytes})."""
+    import re as _re
+    made, kernels = {}, set()
+
+    def per_program(m):
+        p = m.group(0)
+        used = set(_re.findall(r"(%\w+)_f16c\b", p))
+        both = []   # (BF16 parameter, bytes) of the matrices this program launches in both forms
+
+        def decl(d):
+            if d.group(2) not in used:
+                return d.group(0)
+            used.discard(d.group(2))
+            made[d.group(3)] = int(d.group(4))
+            copy = f'{d.group(1)}{d.group(2)}_f16c = command.parameter %weights, "{d.group(3)}#f16" : view<{d.group(4)}xi8>'
+            if len(_re.findall(_re.escape(d.group(2)) + r"\b", p)) == 1:   # nothing launches the BF16 bytes (GEMM_BF16_F16=all): the copy alone
+                return copy
+            both.append((d.group(2), int(d.group(4))))
+            return d.group(0) + "\n" + copy
+        p = _re.sub(r'^([ \t]*)(%\w+) = command\.parameter %weights, "([^"]+)" : view<(\d+)xi8>$', decl, p, flags=_re.M)
+        assert not used, f"GEMM_BF16_F16: no %weights parameter declares {sorted(used)[:8]} in this command program"
+        if not both:
+            return p
+        # Every stage places both forms: a stage's folded branch (%gemm is a stage constant) takes its launches' parameters with
+        # it, and stages of one root that place different parameters do not load ("stage parameter placement N differs").
+        # g_keep_params_<n> does no work; it is launched on the form the stage's own branch does not read.
+        end = "  command.return\n}\n"
+        assert p.endswith(end) and _re.search(r"(?m)^  %gemm = ", p) and _re.search(r"(?m)^  %c1 = index\.constant 1 : index$", p), \
+            "GEMM_BF16_F16: the command program has no top-level %gemm / %c1 / command.return to hang the parameter keep-alive on"
+        defs, keep = "", {"": [], "_f16c": []}
+        for at in range(0, len(both), KEEP_PARAMS):
+            part = both[at:at + KEEP_PARAMS]
+            name = f"g_keep_params_{len(part)}"
+            if name not in kernels:
+                kernels.add(name)
+                defs += (f"// GEMM_BF16_F16: holds {len(part)} parameters in a stage whose own launches do not read them (no work).\n"
+                         f'kernel.def export("{name}") @{name}(%n: index) {{\n  %c1 = index.constant 1 : index\n'
+                         f"  kernel.launch.config workgroups(%n, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index\n}} launch("
+                         + ", ".join(f"%p{i}: buffer" for i in range(len(part))) + ") {\n  kernel.return\n}\n\n")
+            for sfx in keep:
+                keep[sfx].append(f"kernel.launch @{name}[%c1](" + ", ".join(v + sfx for v, _ in part) + ") : [index]("
+                                 + ", ".join(f"view<{b}xi8>" for _, b in part) + ")")
+        tail = ("  scf.if %gemm {\n" + "".join(f"    {l}\n" for l in keep[""]) + "  } else {\n"
+                + "".join(f"    {l}\n" for l in keep["_f16c"]) + "  }\n")
+        return defs + p[:-len(end)] + tail + end
+    text = _re.sub(r"(?ms)^command\.def [^\n]*\n.*?^\}\n", per_program, text)
+    assert "_f16c," not in _re.sub(r"(?ms)^command\.def [^\n]*\n.*?^\}\n", "", text), "GEMM_BF16_F16: a GEMM launch outside a command program"
+    return text, made
 
 
 def linear(fmt, x, s, w, wsize, y, k, n, kval, mode="store", gemm_only=False, width=None):
@@ -6108,24 +6178,30 @@ def linear(fmt, x, s, w, wsize, y, k, n, kval, mode="store", gemm_only=False, wi
     iq = ACT_Q8 and fmt in IQ_FMTS and kval // 32 <= 1024   # wider K (mv_wide: DFlash feature projections) stays f32
     if iq:   # int8 copy (g_quant_q8, launched beside the g_row_scale_f16 that makes x16): see quant_wiring()
         mv_args = mv_args.replace(f", %zero_i32, {x},", f", %zero_i32, {x16}q,")
-    m128 = f"kernel.launch @g_gemm_{fmt}_{mode}_m128[%t, {n}]({args}) : [index, index]({types})"
-    if GEMM_M256 and fmt not in GEMM_HELPER:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
+    gfmt, gargs = gemm_fmt(fmt), args
+    if gfmt != fmt:   # the F16 copies (<w>_f16c: f16_copy_params() declares them beside <w>)
+        assert "f16" not in GEMM_HELPER, "GEMM_BF16_F16 needs the 128/256-row F16 kernels: set GEMM_F16_NATIVE=1"
+        for v in (w if mode == "swiglu" else (w,)):
+            assert f", {v}," in gargs, f"GEMM_BF16_F16: weight {v} is not a GEMM argument"
+            gargs = gargs.replace(f", {v},", f", {v}_f16c,")
+    m128 = f"kernel.launch @g_gemm_{gfmt}_{mode}_m128[%t, {n}]({gargs}) : [index, index]({types})"
+    if GEMM_M256 and gfmt not in GEMM_HELPER:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
         m128 = f"""scf.if %huge {{
-          kernel.launch @g_gemm_{fmt}_{mode}_m256[%t, {n}]({args}) : [index, index]({types})
+          kernel.launch @g_gemm_{gfmt}_{mode}_m256[%t, {n}]({gargs}) : [index, index]({types})
         }} else {{
           {m128}
         }}"""
     gemm = f"""scf.if %big {{
         {m128}
       }} else {{
-        kernel.launch @g_gemm_{fmt}_{mode}[%t, {n}]({args}) : [index, index]({types})
+        kernel.launch @g_gemm_{gfmt}_{mode}[%t, {n}]({gargs}) : [index, index]({types})
       }}"""
     # The 128/256-row kernels tile the outputs by 128 (swiglu: 64 of each weight) and compute only whole tiles: an
     # output width they do not divide (gpt-oss: 2880) keeps the 64-row kernel, or the last columns are never written.
     nv = width if width is not None else int(n) if str(n).isdigit() else NVAL.get(n)
     assert nv, f"linear(): output width {n} is neither a literal nor an NVAL symbol: pass width="
     if nv % (64 if mode == "swiglu" else 128):
-        gemm = f"kernel.launch @g_gemm_{fmt}_{mode}[%t, {n}]({args}) : [index, index]({types})"
+        gemm = f"kernel.launch @g_gemm_{gfmt}_{mode}[%t, {n}]({gargs}) : [index, index]({types})"
     if gemm_only:
         return gemm
     if HC_BF16_MV and fmt == "bf16" and mode == "store" and isinstance(w, str) and re.fullmatch(r"%hc\w*_(down|up)", w):
@@ -6874,7 +6950,9 @@ def lin(fmt, x, s, w, wsize, y, k, n, kval, mode="store", width=None):
         wa, wb = w
         return (lin(fmt, x, s, wa, wsize, y, k, n, kval, width=width) + "\n  " + lin(fmt, x, s, wb, wsize, "%fu", k, n, kval, width=width)
                 + f"\n  kernel.launch @g_silu_mul[%t](%t, {n}, {y}, %fu) : [index](index, index, buffer, buffer)")
-    USED_GEMM.setdefault(fmt, set()).add(mode)
+    if GEMM_BF16_F16_ALL and fmt == "bf16":   # every launch reads the F16 copy
+        fmt, w = "f16", (tuple(v + "_f16c" for v in w) if mode == "swiglu" else w + "_f16c")
+    USED_GEMM.setdefault(gemm_fmt(fmt), set()).add(mode)
     return linear(fmt, x, s, w, wsize, y, k, n, kval, mode, width=width)
 
 
@@ -6892,6 +6970,8 @@ PAIR_PROJ = os.environ.get("PAIR_PROJ", "qg")   # qg (default): q + gate only; k
 def lin2(fmt, x, s, wa, wb, wsize, ya, yb, k, n, kval, width=None):
     """Projections ya = x Wa^T and yb = x Wb^T (same format and size): two lin() calls, except that with PAIR_PROJ the
     int8 8/16-token matvecs take one dual-weight (pair) launch."""
+    if GEMM_BF16_F16_ALL and fmt == "bf16":
+        fmt, wa, wb = "f16", wa + "_f16c", wb + "_f16c"
     iq = ACT_Q8 and fmt in IQ_FMTS and kval // 32 <= 1024
     if not (PAIR_PROJ != "0" and iq):
         return lin(fmt, x, s, wa, wsize, ya, k, n, kval, width=width) + "\n  " + lin(fmt, x, s, wb, wsize, yb, k, n, kval, width=width)
@@ -6899,7 +6979,7 @@ def lin2(fmt, x, s, wa, wb, wsize, ya, yb, k, n, kval, width=None):
     a1 = lambda w, y: f"({n}, %t, %zero_i32, {x16}q, {w}, {y}) : [index, index](index, index, i32, buffer, view<{wsize}xi8>, buffer)"
     a2 = f"({n}, %t, %zero_i32, {x16}q, {wa}, {wb}, {ya}, {yb}) : [index, index](index, index, i32, buffer, view<{wsize}xi8>, view<{wsize}xi8>, buffer, buffer)"
     gemm = lambda w, y: linear(fmt, x, s, w, wsize, y, k, n, kval, gemm_only=True, width=width)
-    USED_GEMM.setdefault(fmt, set()).add("store")
+    USED_GEMM.setdefault(gemm_fmt(fmt), set()).add("store")
     _LIN[0] += 1
     c = _LIN[0]
     return f"""scf.if %gemm {{
@@ -7926,6 +8006,8 @@ def hf_rename(text):
             names[n] = t["hf"]
         if t.get("hf_scale"):
             names[n + "#scale"] = t["hf_scale"]
+        if t.get("hf") and GEMM_BF16_F16:   # the F16 copy the prefill GEMMs read (f16_copy_params)
+            names[n + "#f16"] = t["hf"] + "#f16"
     if not names:
         return text
     # the scale plane of a split-plane weight: a second parameter beside it, <var>_sc, under the internal name "<name>#scale"
@@ -8637,6 +8719,7 @@ if __name__ == "__main__":
     if _acc256:
         env["GEMM_ACC_M256_ONLY"] = ",".join(sorted(_acc256))
     if qg_split_on():
+        assert not GEMM_BF16_F16, "QG_SPLIT with GEMM_BF16_F16: the split kernels are generated for the checkpoint's format"
         env["GEMM_QGS_FMTS"] = ",".join(sorted({fmt_of(f"blk.{i}.attn_q.weight") for i in range(L) if f"blk.{i}.attn_q.weight" in TENS}))
         env["GEMM_QGS_D"] = str(D)
     if MIXED_PAIRS:   # gen_gemm.py emits the mixed-format f16-output swiglu m256 kernels (choice prefill.gemm.m256_mixed)
@@ -8827,7 +8910,12 @@ if __name__ == "__main__":
         assert src_fmt(_hn) == "f16" and not VHEAD_PREP and not _SC and H % 32 == 0 and H <= 1024 and _LS == 1.0, \
             "HEAD_SCREEN: an F16 head of hidden <= 1024 without softcap / logit scale"
         HSCREEN = (_hn, V * H // 32 * 34)
-    if SRC_PREP or MB_USED or VHEAD_PREP or PHEAD_MAIN or HSCREEN or HC_USED:
+    F16_COPIES = {}   # choice prefill.gemm.bf16_f16: {internal name: bytes} of the BF16 matrices whose GEMMs read an F16 copy
+    if GEMM_BF16_F16:
+        text, F16_COPIES = f16_copy_params(text)
+        assert all(TENS[n].get("hf") and src_fmt(n) == "bf16" and b % 64 == 0 for n, b in F16_COPIES.items()), \
+            "GEMM_BF16_F16: BF16 matrices of a safetensors checkpoint (the copy's source key is the HF name)"
+    if SRC_PREP or MB_USED or VHEAD_PREP or PHEAD_MAIN or HSCREEN or HC_USED or F16_COPIES:
         import prep_weights
         entries = {t["hf"]: ("bf16e", "f32_" + t["prep"]["op"], int(math.prod(t["shape"]))) for t in SRC_PREP.values()}
         assert all(t["prep"]["src"] == "bf16" for t in SRC_PREP.values()), "prepared tensors are bf16 in the checkpoint"
@@ -8842,6 +8930,8 @@ if __name__ == "__main__":
         if HSCREEN:   # the screen's Q8_0 copy: every row of the F16 head, read through an explicit source key
             import head_screen
             entries[HSCREEN[0] + head_screen.SCREEN_KEY_SUFFIX] = ("f16", "q8_0", V * H // 32, (V * H * 2, V * H // 32, 0, 0, 0, 0, HSCREEN[0]))
+        for _n, _b in F16_COPIES.items():   # the GEMMs' F16 copy of a BF16 matrix: every 32-value block, read through an explicit source key
+            entries[TENS[_n]["hf"] + "#f16"] = ("bf16", "f16", _b // 64, (_b, _b // 64, 0, 0, 0, 0, TENS[_n]["hf"]))
         _lib = prep_weights.library({e[:2] for e in entries.values()}, have=text)   # the converters (their stage programs are roots of the weight policy)
         if "config.decl @llm.prep_blocks" in text and "config.decl @llm.prep_blocks" in _lib:   # the proposal head's converters (spec_kernels) declared the shared configs already
             _lib = _lib.replace("config.decl @llm.prep_blocks : i64\n\nconfig.decl @llm.prep_input : i64\n\n", "", 1)
@@ -8849,7 +8939,8 @@ if __name__ == "__main__":
         open(os.path.join(out_dir, "weights.loom"), "w", newline="\n").write(
             prep_weights.policy(entries, "the safetensors checkpoint's bf16 norms, A_log, dt_bias and conv1d" + (" and the MTP block's matrices" if MB_USED else "")
                                 + (" and the verified head's Q8_0 copy" if VHEAD_PREP else "") + (" and the proposal head's Q4_0 pieces" if PHEAD_MAIN else "")
-                                + (" and the head screen's Q8_0 copy" if HSCREEN else "")))
+                                + (" and the head screen's Q8_0 copy" if HSCREEN else "")
+                                + (" and the prefill GEMMs' F16 copies of the BF16 matrices" if F16_COPIES else "")))
     text = hf_rename(text)
     if HEAD_PIECES:   # heads read as several prepared tensors (draft.propose.head_pieces, decode.head.verify): one launch per piece
         _pk = []

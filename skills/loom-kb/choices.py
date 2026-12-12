@@ -464,6 +464,16 @@ CHOICE("prefill.gemm.f16_native", "bool", False, "GEMM_F16_NATIVE", kernels=["g_
        doc="Dense F16 GEMMs stage their 16 values with one 32-byte load (gen_gemm.dequant16; the values of @g_f16_values + fptrunc, "
            "which is exact) and get the 128/256-row kernels; off: the shared value helper and the 64-row tile at every size "
            "(all-F16 GGUFs: quant/f16).")
+CHOICE("prefill.gemm.bf16_f16", "str", "", "GEMM_BF16_F16", kernels=["g_gemm_f16_*", "g_prep_bf16_f16", "g_keep_params_*"],
+       rows=ROWS_PREFILL, from_pr="gemm-bf16-f16-copy",
+       doc="BF16 safetensors matrices: '1' = the prefill GEMMs read an F16 copy made at load (weight policy key '<key>#f16', "
+           "g_prep_bf16_f16) through the F16 kernels (set prefill.gemm.f16_native for the 256-row ones); the BF16 GEMM kernels "
+           "already truncate each value to F16 per tile visit, so the GEMMs multiply by the same values. Decode matvecs keep the "
+           "BF16 bytes, both forms are placed (+1x the GEMM'd matrix bytes of device memory) and g_keep_params_<n> launches hold "
+           "the form a stage's folded branch drops, since stages of one root must place the same parameters ('stage parameter "
+           "placement N differs'). 'all' = the matvecs read the copy too (no second form), which changes the weights decode "
+           "multiplies by wherever a BF16 value is not an F16 value. Strix Halo, Qwen3.5-2B fine-tune, 16 requests at context "
+           "8192: '1' 204.7 -> 197.6 ms text, 663.0 -> 641.0 ms video; 'all' 200.2 / 642.8 ms; answers unchanged.")
 CHOICE("prefill.gemm.shape_prof", "bool", False, "GEMM_SHAPE_PROF", kernels=["g_gemm_*_m256*"], rows=ROWS_PREFILL, from_pr="minicpmv47-opt",
        experiment=True,
        doc="Profiling build: each 256-row GEMM launch gets a renamed copy of its kernel per output-width / K symbol pair "
@@ -1561,6 +1571,7 @@ NOT("sub-knobs of qsa.select.score_qpad, qsa.attend.wg8 and qsa.attend.tile16 fo
 NOT("timing-only probes of the 8-wave gfx11 attend kernel (kbench; wrong results)", "QSA_WG8_PROBE")
 NOT("diagnostic of draft.mtp.couple: shifts the position the coupled draw keys on (wrong acceptance; no scope sets it)", "MTP_COUPLE_POS")
 NOT("timing-only ablations of the wave-specialized gfx11 chunked GDN kernel gen_gdn_chunk_ws.py (kbench; wrong results)", "GDN_WS_ABL")
+NOT("sub-knob of prefill.gemm.bf16_f16: parameters one g_keep_params launch holds (a launch arity; no scope sets it)", "GEMM_KEEP_PARAMS")
 NOT("timing-only ablations of the gfx11 wave-specialised m256 GEMM (kbench; wrong results)", "GEMM_M256_WS_ABL")
 NOT("input path or file selection (not a model-affecting knob)", "CATALOG", "LOOM_SKILLS", "LOOM_KB_ROOT", "LOOM_ROOT", "VENV", "HF", "HF_HOME",
     "HF_HUB_CACHE", "LD_LIBRARY_PATH", "LOOM_SERVE_STATE", "VISION_TEST_DIR", "FLASH2_OUT", "LLM_OUT")
