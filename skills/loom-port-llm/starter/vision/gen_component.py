@@ -9,7 +9,9 @@ prepare_batch prepends a 64-byte device header [src_w, src_h, channels, pixel by
 to the packed cohort (one image per run). EXIF orientation is ignored and alpha dropped, like
 llama.cpp's stb_image RGB load.
 Two planes (encoder.two_planes: a video's frame pair, one run per pair): the header continues with
-[second plane's pixel byte offset, second plane's channels]; a one-plane request names its plane twice."""
+[second plane's pixel byte offset, second plane's channels]; a one-plane request names its plane twice.
+Antialiased bilinear (encoder.hf_preprocess): words 8 and 9 are the fixed-point precision of the horizontal and the
+vertical pass (@vision_aa_precision)."""
 import encoder as EN
 import gen_vision as G
 
@@ -38,13 +40,19 @@ def resize_kernels(filt, planes2=False):
             count = None
         _, base = G.resize_pass(filt, axis, 3)
         base = base.replace(f"v_resize_{filt}_{axis}3", name)
+        aa = filt == G.AA
+        if aa:   # the pass's fixed-point precision comes from the header too (control_program's @vision_aa_precision)
+            dims += f"\n  %prec32 = view.load %hv[{8 if axis == 'h' else 9}] : view<16xi32> -> i32"
+            a = "  %prec_ix = index.assume %prec_arg [range(%prec_arg, 14, 22)] : index\n  %prec = index.cast %prec_ix : index to i32\n"
+            assert base.count(a) == 1
+            base = base.replace(a, "  %prec = scalar.assume %prec32 [range(%prec32, 14, 22)] : i32\n")
         # replace the launch ABI: (count, in_n, out_n, other, src, dst) -> (out_n, other, hdr, src, dst)
+        launch = "} launch(%count_arg: index, %in_n_arg: index, %out_n_arg: index, %other_arg: index, " + ("%prec_arg: index, " if aa else "") + "%src: buffer, %dst: buffer) {"
+        assert base.count(launch) == 1
         if axis == "h":   # the header is at the start of the source payload: one binding
-            base = base.replace("} launch(%count_arg: index, %in_n_arg: index, %out_n_arg: index, %other_arg: index, %src: buffer, %dst: buffer) {",
-                                "} launch(%out_n_arg: index, %other_arg: index, %src: buffer, %dst: buffer) {")
+            base = base.replace(launch, "} launch(%out_n_arg: index, %other_arg: index, %src: buffer, %dst: buffer) {")
         else:
-            base = base.replace("} launch(%count_arg: index, %in_n_arg: index, %out_n_arg: index, %other_arg: index, %src: buffer, %dst: buffer) {",
-                                "} launch(%out_n_arg: index, %other_arg: index, %hdr: buffer, %src: buffer, %dst: buffer) {")
+            base = base.replace(launch, "} launch(%out_n_arg: index, %other_arg: index, %hdr: buffer, %src: buffer, %dst: buffer) {")
         hdr = f'''  %zero_h = index.constant 0 : offset
   %hv = buffer.view {"%src" if axis == "h" else "%hdr"}[%zero_h] : buffer -> view<16xi32>
 {dims}
@@ -255,7 +263,7 @@ def encoder_program(c, max_side=4096):
     p = EN.build(c)
     kernels = dict(p.kernels)
     planes2 = EN.two_planes(c)
-    rk = resize_kernels(FILTER[c["family"]], planes2)
+    rk = resize_kernels(G.AA if EN.hf_preprocess(c) else FILTER[c["family"]], planes2)
     for n, s in rk:
         kernels[n] = s
     ck = copy_kernel(); kernels[ck[0]] = ck[1]
@@ -460,6 +468,84 @@ BUDGET = """  // Reserve overlap headroom so the projector completes before a ne
 """
 
 
+# torch's fixed-point precision of one antialiased bilinear pass on uint8 (preprocess.aa_weights): the largest normalized
+# weight of the pass decides it, so the weights are walked here in the order and the arithmetic of the resize kernel.
+AA_PRECISION = '''
+func.def @vision_aa_precision(%n_in: i32, %n_out: i32) -> (i32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c22 = index.constant 22 : index
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %max32 = scalar.constant 16384 : i32
+  %zf = scalar.constant 0.0 : f64
+  %halff = scalar.constant 0.5 : f64
+  %onef = scalar.constant 1.0 : f64
+  %twof = scalar.constant 2.0 : f64
+  %limit = scalar.constant 32768.0 : f64
+  %in0 = scalar.maxui %n_in, %one32 : i32
+  %in1 = scalar.minui %in0, %max32 : i32
+  %out0 = scalar.maxui %n_out, %one32 : i32
+  %out1 = scalar.minui %out0, %max32 : i32
+  %in_f = scalar.uitofp %in1 : i32 to f64
+  %out_f = scalar.uitofp %out1 : i32 to f64
+  %out64 = scalar.extui %out1 : i32 to i64
+  %out_b = scalar.assume %out64 [range(%out64, 1, 16384)] : i64
+  %out_n = index.cast %out_b : i64 to index
+  %scale = scalar.divf %in_f, %out_f : f64
+  %fs = scalar.maxnumf %scale, %onef : f64
+  %ss = scalar.divf %onef, %fs : f64
+  %best, %of_end = scf.for %o = [%c0 to %out_n step %c1](%b = %zf : f64, %of = %zf : f64) -> (f64, f64) {
+    %oh = scalar.addf %of, %halff : f64
+    %center = scalar.mulf %oh, %scale : f64
+    %lo0 = scalar.subf %center, %fs : f64
+    %lo1 = scalar.addf %lo0, %halff : f64
+    %lo2 = scalar.maxnumf %lo1, %zf : f64
+    %lo = scalar.fptoui %lo2 : f64 to i32
+    %hi0 = scalar.addf %center, %fs : f64
+    %hi1 = scalar.addf %hi0, %halff : f64
+    %hi2 = scalar.fptoui %hi1 : f64 to i32
+    %hi3 = scalar.minui %hi2, %in1 : i32
+    %hi = scalar.maxui %hi3, %lo : i32
+    %cnt32 = scalar.subi %hi, %lo : i32
+    %cnt64 = scalar.extui %cnt32 : i32 to i64
+    %cnt_b = scalar.assume %cnt64 [range(%cnt64, 0, 16384)] : i64
+    %cnt = index.cast %cnt_b : i64 to index
+    %lo_f = scalar.uitofp %lo : i32 to f64
+    %sum, %top, %xf_end = scf.for %x = [%c0 to %cnt step %c1](%acc = %zf : f64, %m = %zf : f64, %xf = %lo_f : f64) -> (f64, f64, f64) {
+      %d0 = scalar.subf %xf, %center : f64
+      %d1 = scalar.addf %d0, %halff : f64
+      %d = scalar.mulf %d1, %ss : f64
+      %wa = scalar.absf %d : f64
+      %wb = scalar.subf %onef, %wa : f64
+      %w = scalar.maxnumf %wb, %zf : f64
+      %na = scalar.addf %acc, %w : f64
+      %nm = scalar.maxnumf %m, %w : f64
+      %nx = scalar.addf %xf, %onef : f64
+      scf.yield %na, %nm, %nx : f64, f64, f64
+    }
+    %nz = scalar.cmpf ogt, %sum, %zf : f64
+    %div = scf.select %nz, %sum, %onef : f64
+    %wn = scalar.divf %top, %div : f64
+    %nb = scalar.maxnumf %b, %wn : f64
+    %nof = scalar.addf %of, %onef : f64
+    scf.yield %nb, %nof : f64, f64
+  }
+  // the largest precision (at most 22 bits) whose biggest weight still fits int16
+  %prec, %pow_end = scf.for %k = [%c0 to %c22 step %c1](%p = %zero32 : i32, %pow = %twof : f64) -> (i32, f64) {
+    %v0 = scalar.mulf %best, %pow : f64
+    %v = scalar.addf %v0, %halff : f64
+    %fits = scalar.cmpf olt, %v, %limit : f64
+    %inc = scalar.extui %fits : i1 to i32
+    %np = scalar.addi %p, %inc : i32
+    %npow = scalar.addf %pow, %pow : f64
+    scf.yield %np, %npow : i32, f64
+  }
+  func.return %prec : i32
+}
+'''
+
+
 def control_program(c, out_dim, max_rows, scratch_bytes, budget=0):
     """Request/batch/run callbacks plus the memory forecast."""
     keys = stage_keys(c); nm = 2 + len(keys)
@@ -529,6 +615,12 @@ def control_program(c, out_dim, max_rows, scratch_bytes, budget=0):
   view.store %pix_abs2, %hdr[6] : i32, view<16xi32>
   view.store %channels2, %hdr[7] : i32, view<16xi32>
 ''' if planes2 else ""
+    aa = EN.hf_preprocess(c)   # the antialiased bilinear passes read their precision from the header (two planes are one size)
+    aa_store = '''  %prec_h = func.call @vision_aa_precision(%src_w, %dst_w) : (i32, i32) -> (i32)
+  %prec_v = func.call @vision_aa_precision(%src_h, %dst_h) : (i32, i32) -> (i32)
+  view.store %prec_h, %hdr[8] : i32, view<16xi32>
+  view.store %prec_v, %hdr[9] : i32, view<16xi32>
+''' if aa else ""
     return f'''// Image component control (generated by gen_component.py).
 type.decl import("finite", "batch") @FiniteBatch
 func.decl import("finite", "batch_pack") @finite_batch_pack(%batch: ptr<@FiniteBatch>) -> (buffer, buffer)
@@ -582,7 +674,7 @@ func.def public @text_image_prepare_request_v1(%state: buffer, %request: buffer)
   %units = scalar.constant 1 : i64
   func.return %request, %units, %tag : buffer, i64, i64
 }}
-
+{AA_PRECISION if aa else ""}
 func.def public @text_image_prepare_batch_v1(%state: buffer, %tags: buffer, %batch: ptr<@FiniteBatch>) -> (i32, buffer, buffer) {{
   %ranges, %packed = func.call @finite_batch_pack(%batch) : (ptr<@FiniteBatch>) -> (buffer, buffer)
   %origin = index.constant 0 : offset
@@ -633,7 +725,7 @@ func.def public @text_image_prepare_batch_v1(%state: buffer, %tags: buffer, %bat
   view.store %pix_abs, %hdr[3] : i32, view<16xi32>
   view.store %dst_w, %hdr[4] : i32, view<16xi32>
   view.store %dst_h, %hdr[5] : i32, view<16xi32>
-{plane2_store}  // plan: [output bytes, result bytes, 1 request, rows] [first row, rows, 0] then [byte offset, width] per row
+{plane2_store}{aa_store}  // plan: [output bytes, result bytes, 1 request, rows] [first row, rows, 0] then [byte offset, width] per row
   %rows64 = scalar.extui %rows32 : i32 to i64
   %rb = scalar.assume %rows64 [range(%rows64, 1, {max_rows})] : i64
   %rows = index.cast %rb : i64 to index

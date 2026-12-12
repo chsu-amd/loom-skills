@@ -1374,6 +1374,14 @@ CHOICE("vision.projection_budget", "int", 0, "VISION_PROJECTION_BUDGET", kernels
        doc="Bytes the image control program reserves beside the largest stage (vision_control.loom @..._memory) instead of the "
            "encoder scratch estimate (0: the estimate). A larger reservation lets the projector finish beside a text prefill that "
            "fills the context. Qwen4-35B-A3B R9700 at 262144 context: 2 GiB (the estimate is 0.53 GiB at 1024 image tokens).")
+CHOICE("vision.preprocess", "str", "", "VISION_PREPROCESS", kernels=["vision"], rows=[], from_pr="qwen3vl-hf-preprocess",
+       doc="The image size rule and resize of a qwen3vl_merger image tower. Empty: llama.cpp's (bicubic to the size its mtmd picks). "
+           "hf-bilinear: transformers' Qwen3-VL processors with resample 2, for a deployment whose reference is a server that runs "
+           "those processors. The size is their smart_resize (preprocess.hf_target_size: 65536 to 16777216 pixels for an image, "
+           "4096 to 25165824 pixels over the sampled frames for a clip), then the build's token maximum by the same rule; the "
+           "resize is torch's antialiased bilinear on 8-bit pixels (preprocess.aa_resize, equal byte for byte). Their default "
+           "resample 3 (bicubic) is not written. A two-plane build also declares the processors' frame sampling in its card "
+           "(llm.video_sample_fps 2, llm.video_min_frames 4, llm.video_max_frames 768) for a server that samples a video file.")
 CHOICE("qsa.cache.compact", "bool", False, "QSA_COMPACT_CACHE", kernels=["qsa_index_k", "qsa_index_pool", "qsa_score_chunk", "qsa_topk",
        "qsa_select_tiles", "program"], rows=ROWS_ALL, from_pr="qsa-compact-split",
        doc="QSA indexer cache in compact planes (gen_qsa.py): per QSA layer, each KP-block of positions is one group of KP-1 raw "

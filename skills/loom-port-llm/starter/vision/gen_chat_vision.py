@@ -403,6 +403,113 @@ func.def @vision_glimmer_pick(%hf: f64, %hc: f64, %wf: f64, %wc: f64, %ar: f64, 
 }}
 '''
 
+def geometry_hf(P, m, tmax):
+    """@vision_geometry(w, h, frames) -> (tw, th, rows): the target size of transformers' Qwen3-VL processors
+    (preprocess.hf_target_size, in double as there). frames = 0: an image; otherwise the clip's sampled frame count,
+    which the video rule weighs the frame area by. tmax: the build's token limit per image or frame."""
+    import preprocess as PP
+    f = P * m
+    def side(o, src, beta, op, rnd, floor_f):   # one side of a rescale: rnd(src op beta / f) * f, at least f for the over rule
+        s = f'''  %{o}0 = scalar.{op} %{src}, %{beta} : f64
+  %{o}1 = scalar.divf %{o}0, %ff : f64
+  %{o}2 = scalar.{rnd} %{o}1 : f64
+  %{o}{'3' if floor_f else ''} = scalar.mulf %{o}2, %ff : f64
+'''
+        return s + (f"  %{o} = scalar.maxnumf %{o}3, %ff : f64\n" if floor_f else "")
+    def cap(o, v, other):   # min(v, max(f, floor(floor(budget / other) / f) * f))
+        return f'''  %{o}_a = scalar.divf %budget, %{other} : f64
+  %{o}_b = scalar.floorf %{o}_a : f64
+  %{o}_c = scalar.divf %{o}_b, %ff : f64
+  %{o}_d = scalar.floorf %{o}_c : f64
+  %{o}_e = scalar.mulf %{o}_d, %ff : f64
+  %{o}_f = scalar.maxnumf %{o}_e, %ff : f64
+  %{o}_lt = scalar.cmpf olt, %{o}_f, %{v} : f64
+  %{o} = scf.select %{o}_lt, %{o}_f, %{v} : f64
+'''
+    return f'''func.def @vision_geometry(%w: i32, %h: i32, %frames: i32) -> (i32, i32, i32) {{
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %two32 = scalar.constant 2 : i32
+  %oned = scalar.constant 1.0 : f64
+  %twod = scalar.constant 2.0 : f64
+  %ff = scalar.constant {float(f)} : f64
+  %is_video = scalar.cmpi ne, %frames, %zero32 : i32
+  // a clip: its frame count (at least one pair) and that count rounded to whole pairs, half to even
+  %clip = scalar.maxui %frames, %two32 : i32
+  %clipd = scalar.uitofp %clip : i32 to f64
+  %pairs0 = scalar.divf %clipd, %twod : f64
+  %pairs = scalar.roundevenf %pairs0 : f64
+  %clip_even = scalar.mulf %pairs, %twod : f64
+  %t = scf.select %is_video, %clipd, %oned : f64
+  %t_bar = scf.select %is_video, %clip_even, %oned : f64
+  %mn_image = scalar.constant {float(PP.HF_IMAGE_PIXELS[0])} : f64
+  %mx_image = scalar.constant {float(PP.HF_IMAGE_PIXELS[1])} : f64
+  %mn_video = scalar.constant {float(PP.HF_VIDEO_PIXELS[0])} : f64
+  %mx_video = scalar.constant {float(PP.HF_VIDEO_PIXELS[1])} : f64
+  %mn = scf.select %is_video, %mn_video, %mn_image : f64
+  %mx = scf.select %is_video, %mx_video, %mx_image : f64
+  %w1 = scalar.maxui %w, %one32 : i32
+  %h1 = scalar.maxui %h, %one32 : i32
+  %w0 = scalar.uitofp %w1 : i32 to f64
+  %h0 = scalar.uitofp %h1 : i32 to f64
+  // the video rule first brings a side below the patch-merge size up to it
+  %small_h = scalar.cmpf olt, %h0, %ff : f64
+  %small_w = scalar.cmpf olt, %w0, %ff : f64
+  %small0 = scalar.ori %small_h, %small_w : i1
+  %small = scalar.andi %small0, %is_video : i1
+  %up_h = scalar.divf %ff, %h0 : f64
+  %up_w = scalar.divf %ff, %w0 : f64
+  %up = scalar.maxnumf %up_h, %up_w : f64
+  %hs0 = scalar.mulf %h0, %up : f64
+  %ws0 = scalar.mulf %w0, %up : f64
+  %hs = scalar.floorf %hs0 : f64
+  %ws = scalar.floorf %ws0 : f64
+  %hd = scf.select %small, %hs, %h0 : f64
+  %wd = scf.select %small, %ws, %w0 : f64
+  %hq = scalar.divf %hd, %ff : f64
+  %wq = scalar.divf %wd, %ff : f64
+  %hr = scalar.roundevenf %hq : f64
+  %wr = scalar.roundevenf %wq : f64
+  %hb = scalar.mulf %hr, %ff : f64
+  %wb = scalar.mulf %wr, %ff : f64
+  %area_b = scalar.mulf %hb, %wb : f64
+  %vol = scalar.mulf %t_bar, %area_b : f64
+  %over = scalar.cmpf ogt, %vol, %mx : f64
+  %under = scalar.cmpf olt, %vol, %mn : f64
+  %hw = scalar.mulf %hd, %wd : f64
+  %thw = scalar.mulf %t, %hw : f64
+  %r_over = scalar.divf %thw, %mx : f64
+  %b_over = scalar.sqrtf %r_over : f64
+{side("ho", "hd", "b_over", "divf", "floorf", True)}{side("wo", "wd", "b_over", "divf", "floorf", True)}  %r_under = scalar.divf %mn, %thw : f64
+  %b_under = scalar.sqrtf %r_under : f64
+{side("hu", "hd", "b_under", "mulf", "ceilf", False)}{side("wu", "wd", "b_under", "mulf", "ceilf", False)}  %hp0 = scf.select %under, %hu, %hb : f64
+  %wp0 = scf.select %under, %wu, %wb : f64
+  %hp = scf.select %over, %ho, %hp0 : f64
+  %wp = scf.select %over, %wo, %wp0 : f64
+  // the build's token limit: a frame above it is scaled down by the over-limit rule
+  %budget = scalar.constant {float(tmax * f * f)} : f64
+  %area_p = scalar.mulf %hp, %wp : f64
+  %big = scalar.cmpf ogt, %area_p, %budget : f64
+  %r_big = scalar.divf %hw, %budget : f64
+  %b_big = scalar.sqrtf %r_big : f64
+{side("hg", "hd", "b_big", "divf", "floorf", True)}{side("wg", "wd", "b_big", "divf", "floorf", True)}  %hl0 = scf.select %big, %hg, %hp : f64
+  %wl0 = scf.select %big, %wg, %wp : f64
+  // sides and rows inside the build's limits whatever the aspect ratio (transformers rejects one above 200)
+  %max_side = scalar.constant {float(PP.HF_MAX_SIDE)} : f64
+  %h_long = scalar.cmpf ogt, %hl0, %max_side : f64
+  %w_long = scalar.cmpf ogt, %wl0, %max_side : f64
+  %hl = scf.select %h_long, %max_side, %hl0 : f64
+  %wl = scf.select %w_long, %max_side, %wl0 : f64
+{cap("tw_d", "wl", "hl")}{cap("th_d", "hl", "tw_d")}  %tw = scalar.fptoui %tw_d : f64 to i32
+  %th = scalar.fptoui %th_d : f64 to i32
+  %fi = scalar.constant {f} : i32
+  %gh = scalar.divui %th, %fi : i32
+  %gw = scalar.divui %tw, %fi : i32
+  %rows = scalar.muli %gh, %gw : i32
+  func.return %tw, %th, %rows : i32, i32, i32
+}}
+'''
+
 def _chat_lib(img_beg, img_end, geometry_src):
     S = "\x1aLOOM_IMAGE\x1a"
     return f'''
@@ -878,16 +985,24 @@ def _with_video(src):
     return src[:lo] + body + src[hi:] + VIDEO_LIB
 
 
-def chat_lib(img_beg, img_end, geometry_src, extra_meta=(), img_tag=None, video=False):
+def chat_lib(img_beg, img_end, geometry_src, extra_meta=(), img_tag=None, video=False, frames_arg=False):
     """extra_meta: names of the metadata words @vision_geometry returns after (width, height, rows) (granite4_vision:
     ANYRES_META); the request metadata is then [width, height, *extra] instead of [width, height].
     img_tag (minicpmv4_7): (before, after) the image's index in the prompt; prepare_input encodes the tag before each
     image's rows (the index counts images over the whole conversation, which only the marker list sees).
-    video (encoder.two_planes): video parts, see VIDEO_LIB."""
+    video (encoder.two_planes): video parts, see VIDEO_LIB.
+    frames_arg (geometry_hf): @vision_geometry takes a third argument, a video part's frame count and 0 for an image."""
     src = _chat_lib(img_beg, img_end, geometry_src)
     if video:
         assert img_beg and not extra_meta and not img_tag
         src = _with_video(src)
+    if frames_arg:
+        assert not extra_meta
+        a = "      %tw, %th, %rows = func.call @vision_geometry(%width, %height) : (i32, i32) -> (i32, i32, i32)\n"
+        b = "      %tw, %th, %rows = func.call @vision_geometry(%width, %height, %clip_frames) : (i32, i32, i32) -> (i32, i32, i32)\n"
+        clip = "      %clip_frames = scf.select %is_video, %count_bound, %zero32 : i32\n" if video else ""
+        assert src.count(a) == 1, a
+        src = src.replace(a, clip + (b if video else b.replace("%clip_frames", "%zero32")))
     if img_tag:
         src = _with_tag(src) + image_tag(img_tag)
     if not img_beg:   # no begin marker (granite4_vision): no zero-length copy

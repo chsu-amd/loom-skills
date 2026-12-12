@@ -134,4 +134,61 @@ bad3 = [s for s in res["samples"] if not s["passed"]]
 for s in bad3[:10]:
     print("FAIL", s["case"], str(s["expectations"].get("failures"))[:300])
 print(("PASS" if not bad3 and len(res["samples"]) == ncase else "FAIL") + f" t_canvas_minicpmv4_7 ({len(res['samples'])}/{ncase} rows and tags)")
-sys.exit(1 if bad or bad2 or bad3 else 0)
+
+# qwen3vl_merger with vision.preprocess = hf-bilinear: transformers' size rules (geometry_hf vs preprocess.hf_target_size) for an
+# image (frames 0) and for a clip's sampled frame count, at three token maximums. HF_SIZES are the sizes transformers 5.22.2
+# returned (Qwen2VLImageProcessor; Qwen3VLVideoProcessor on 5 frames), at a maximum that leaves its own limits alone.
+HF_SIZES = [((356, 428, 0), (352, 416)), ((198, 248, 0), (256, 288)), ((1280, 720, 0), (1280, 704)), ((61, 97, 0), (224, 352)),
+            ((1920, 1080, 0), (1920, 1088)), ((3840, 2160, 0), (3840, 2176)), ((30, 40, 0), (224, 320)), ((4000, 3000, 0), (4000, 3008)),
+            ((5000, 5000, 0), (4096, 4096)), ((198, 248, 5), (192, 256)), ((402, 346, 5), (416, 352)), ((882, 616, 5), (896, 608)),
+            ((376, 732, 5), (384, 736)), ((458, 530, 5), (448, 544)), ((984, 522, 5), (992, 512)), ((1362, 874, 5), (1376, 864)),
+            ((356, 428, 5), (352, 416))]
+for (w, h, fr), want in HF_SIZES:
+    assert PP.hf_target_size(w, h, 32, fr, 16384 * 1024) == want, (w, h, fr)
+hsz = [k for k, _ in HF_SIZES] + [(1, 1, 0), (1, 1, 5), (4096, 1, 0), (1, 4096, 0), (4096, 4096, 0), (16384, 16384, 0), (16384, 16, 0),
+                                  (16, 16384, 5), (10, 4000, 5), (20, 20, 2), (20, 20, 5), (31, 500, 2), (64, 64, 1), (64, 64, 3),
+                                  (4096, 4096, 768), (1920, 1080, 768), (640, 360, 6), (33, 31, 7)]
+hsz += [(int(a), int(b), int(c)) for a, b, c in zip(rng.integers(1, 4097, 60), rng.integers(1, 4097, 60), rng.choice([0, 0, 2, 5, 16, 300], 60))]
+hsz += [(int(a), int(b), int(c)) for a, b, c in zip(rng.integers(1, 200, 30), rng.integers(1, 200, 30), rng.choice([0, 2, 5], 30))]
+bad4 = []
+for tmax in (4096, 16384, 512):
+    lines = []
+    for i, (w, h, fr) in enumerate(hsz):
+        tw, th = PP.hf_target_size(w, h, 32, fr, tmax * 1024)
+        lines.append(f"check.case public @hf_{i}_{w}x{h}_{fr} {{\n  %w = check.literal value({w}) : i32\n  %h = check.literal value({h}) : i32\n"
+                     f"  %n = check.literal value({fr}) : i32\n  %r_w, %r_h, %r_rows = func.call @vision_geometry(%w, %h, %n) : (i32, i32, i32) -> (i32, i32, i32)\n"
+                     + "".join(f"  %x_{n} = check.literal value({v}) : i32\n  check.expect.equal actual(%r_{n}) expected(%x_{n}) : i32\n"
+                               for n, v in zip(("w", "h", "rows"), (tw, th, (tw // 32) * (th // 32))))
+                     + "  check.return\n}\n")
+    open(os.path.join(d, f"geometry_hf_{tmax}.loom"), "w").write(GCV.geometry_hf(16, 2, tmax) + "\n" + "".join(lines))
+    r = subprocess.run([os.path.join(V.BIN, "loom-test"), f"geometry_hf_{tmax}.loom"], cwd=d, capture_output=True, text=True)
+    try:
+        res = json.loads(r.stdout)
+    except ValueError:
+        print("COMPILE FAIL", (r.stderr + r.stdout)[-3000:]); sys.exit(1)
+    b = [s for s in res["samples"] if not s["passed"]]; bad4 += b
+    for s in b[:10]:
+        print("FAIL", s["case"], str(s["expectations"].get("failures"))[:300])
+    print(("PASS" if not b and len(res["samples"]) == len(hsz) else "FAIL") + f" t_geometry_hf_{tmax} ({len(res['samples'])}/{len(hsz)} sizes)")
+
+# @vision_aa_precision (gen_component: header words 8 and 9 of an hf-bilinear payload) vs preprocess.aa_weights' fixed-point bits
+import gen_component as GC
+psz = [(16, 16), (1, 1), (1, 64), (64, 1), (3, 2), (2, 3), (800, 816), (500, 480), (1362, 1376), (874, 864), (4096, 32), (32, 4096),
+       (16384, 32), (4096, 4064), (16384, 16384)] + [(int(a), int(b)) for a, b in zip(rng.integers(1, 4097, 40), rng.integers(1, 4097, 40))]
+lines = []; seen = set()
+for i, (n_in, n_out) in enumerate(psz):
+    bits = PP.aa_weights(n_in, n_out)[4]; seen.add(bits)
+    lines.append(f"check.case public @prec_{i}_{n_in}_{n_out} {{\n  %a = check.literal value({n_in}) : i32\n  %b = check.literal value({n_out}) : i32\n"
+                 f"  %p = func.call @vision_aa_precision(%a, %b) : (i32, i32) -> (i32)\n  %x = check.literal value({bits}) : i32\n"
+                 "  check.expect.equal actual(%p) expected(%x) : i32\n  check.return\n}\n")
+open(os.path.join(d, "aa_precision.loom"), "w").write(GC.AA_PRECISION + "\n" + "".join(lines))
+r = subprocess.run([os.path.join(V.BIN, "loom-test"), "aa_precision.loom"], cwd=d, capture_output=True, text=True)
+try:
+    res = json.loads(r.stdout)
+except ValueError:
+    print("COMPILE FAIL", (r.stderr + r.stdout)[-3000:]); sys.exit(1)
+bad5 = [s for s in res["samples"] if not s["passed"]]
+for s in bad5[:10]:
+    print("FAIL", s["case"], str(s["expectations"].get("failures"))[:300])
+print(("PASS" if not bad5 and len(res["samples"]) == len(psz) else "FAIL") + f" t_aa_precision ({len(res['samples'])}/{len(psz)} sizes, bits {sorted(seen)})")
+sys.exit(1 if bad or bad2 or bad3 or bad4 or bad5 else 0)

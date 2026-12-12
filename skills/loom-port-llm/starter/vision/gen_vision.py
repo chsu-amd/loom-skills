@@ -1983,8 +1983,12 @@ def clamp():
 
 # ---- Pillow-compatible separable resample (llama.cpp mtmd img_tool::resize_pillow), u8 -> u8 ----
 FILTERS = {"bilinear": 1.0, "bicubic": 2.0, "lanczos": 3.0}
+# torch's antialiased bilinear on uint8 (transformers' Qwen3-VL processors with resample 2; preprocess.aa_weights): the
+# same triangle filter, the weights in double and in the fixed-point precision of the pass instead of 22 bits.
+AA = "bilinear_aa"
+FILTERS[AA] = 1.0
 def _filter_code(filt, x, out):
-    if filt == "bilinear":
+    if filt in ("bilinear", AA):
         return f'''      {out}_a = scalar.absf {x} : f32
       {out}_b = scalar.subf %onef, {out}_a : f32
       {out} = scalar.maxnumf {out}_b, %zf : f32'''
@@ -2170,6 +2174,20 @@ $STORES
     src = src.replace("%c1x1", "%c1").replace("%c0x0", "%c0").replace("%c1x2", "%c2x")
     src = src.replace("    %de0 = index.mul %dst_idx, %c3 : index", "    %de0 = index.mul %dst_idx, %c3 : index\n    %c2x = index.constant 2 : index")
     src = src.replace("  %cols = index.add %other, %c0x : index\n", "")
+    if filt == AA:   # the launch passes the precision of the pass (14..22 bits) after the other dimension
+        src = src.replace("f32", "f64")
+        for a, b in (("%other_arg: index, %src: buffer, %dst: buffer) {", "%other_arg: index, %prec_arg: index, %src: buffer, %dst: buffer) {"),
+                     ("  %other = index.assume %other_arg [range(%other_arg, 1, 65536)] : index\n",
+                      "  %other = index.assume %other_arg [range(%other_arg, 1, 65536)] : index\n"
+                      "  %prec_ix = index.assume %prec_arg [range(%prec_arg, 14, 22)] : index\n  %prec = index.cast %prec_ix : index to i32\n"),
+                     ("    %fxp = scalar.constant 4194304.0 : f64\n",
+                      "    %onei = scalar.constant 1 : i32\n    %fxp_i = scalar.shli %onei, %prec : i32\n    %fxp = scalar.sitofp %fxp_i : i32 to f64\n"),
+                     ("    %bias = scalar.constant 2097152 : i32\n", "    %prec_m1 = scalar.subi %prec, %onei : i32\n    %bias = scalar.shli %onei, %prec_m1 : i32\n"),
+                     ("    %sh = scalar.constant 22 : i32\n", "")):
+            assert src.count(a) == 1, a
+            src = src.replace(a, b)
+        assert src.count(", %sh : i32") == 3
+        src = src.replace(", %sh : i32", ", %prec : i32")
     if axis == "v":
         src = src.replace("$OTHERV", "")
         src = src.replace("    %col = index.div %i, %out_n : index", "    %o_v = index.div %i, %other : index\n    %col = index.rem %i, %other : index").replace("    %o = index.rem %i, %out_n : index\n", "")

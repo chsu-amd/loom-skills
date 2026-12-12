@@ -72,6 +72,70 @@ def preprocess(img_u8, family, patch):
     F = FAMILY[family]; w, h = target_size(img_u8.shape[1], img_u8.shape[0], patch, F["merge"], *F["tokens"], F["half_even"])
     return resize(img_u8, w, h, F["filt"]).astype(np.float32) / 255.0
 
+# ---- transformers' Qwen3-VL processors with resample 2 (choice vision.preprocess = hf-bilinear) ----
+# The size rules are smart_resize of the image processor (per image) and of the video processor (over the sampled frame
+# count), in double as there. The pixel bounds are the processors' defaults (size.shortest_edge, size.longest_edge).
+# The resize is torch's antialiased bilinear on uint8, which is what both processors run for resample 2.
+HF_IMAGE_PIXELS = (65536, 16777216)
+HF_VIDEO_PIXELS = (4096, 25165824)
+HF_MAX_SIDE = 16384
+
+def hf_target_size(w, h, f, frames=0, budget_px=0):
+    """(width, height) of one image (frames = 0) or of each frame of a clip of `frames` sampled frames; f = patch * merge.
+    Departures from transformers: a 1-frame clip counts as 2 frames and an aspect ratio above 200 gets a size (both raise
+    there), and a frame above budget_px pixels (the build's token limit) is scaled down by the over-limit rule."""
+    if frames:
+        t = max(frames, 2); tb = round(t / 2) * 2; mn, mx = HF_VIDEO_PIXELS
+        if h < f or w < f:
+            s = max(f / h, f / w); h, w = int(h * s), int(w * s)
+    else:
+        t = tb = 1; mn, mx = HF_IMAGE_PIXELS
+    hb, wb = round(h / f) * f, round(w / f) * f
+    if tb * hb * wb > mx:
+        beta = math.sqrt(t * h * w / mx)
+        hb = max(f, math.floor(h / beta / f) * f); wb = max(f, math.floor(w / beta / f) * f)
+    elif tb * hb * wb < mn:
+        beta = math.sqrt(mn / (t * h * w))
+        hb = math.ceil(h * beta / f) * f; wb = math.ceil(w * beta / f) * f
+    if budget_px and hb * wb > budget_px:
+        beta = math.sqrt(h * w / budget_px)
+        hb = max(f, math.floor(h / beta / f) * f); wb = max(f, math.floor(w / beta / f) * f)
+    hb, wb = min(hb, HF_MAX_SIDE), min(wb, HF_MAX_SIDE)   # reached only by an aspect ratio above 200
+    if budget_px:
+        wb = min(wb, max(f, budget_px // hb // f * f)); hb = min(hb, max(f, budget_px // wb // f * f))
+    return wb, hb
+
+def aa_weights(n_in, n_out):
+    """torch's antialiased bilinear weights for uint8: (xmin[n_out], xcnt[n_out], ksize, int weights[n_out, ksize], bits).
+    The fixed-point precision `bits` is the largest that keeps the biggest weight of the pass inside int16."""
+    scale = n_in / n_out; support = max(scale, 1.0); inv = 1.0 / support; ksize = int(math.ceil(support)) * 2 + 1
+    xmin = np.zeros(n_out, np.int32); xcnt = np.zeros(n_out, np.int32); wf = np.zeros((n_out, ksize)); wmax = 0.0
+    for xx in range(n_out):
+        c = scale * (xx + 0.5); lo = max(0, int(c - support + 0.5)); cnt = min(n_in, int(c + support + 0.5)) - lo
+        w = [max(0.0, 1.0 - abs((x + lo - c + 0.5) * inv)) for x in range(cnt)]; s = 0.0
+        for v in w: s += v   # torch's running sum (sum() compensates since Python 3.12)
+        if s != 0: w = [v / s for v in w]
+        wf[xx, :cnt] = w; wmax = max(wmax, max(w)); xmin[xx], xcnt[xx] = lo, cnt
+    bits = 0
+    while bits < 22 and int(0.5 + wmax * (1 << (bits + 1))) < (1 << 15): bits += 1
+    return xmin, xcnt, ksize, (0.5 + wf * (1 << bits)).astype(np.int32), bits
+
+def aa_pass(img, axis, n_out):
+    """img uint8 [H, W, C]; resample along axis (1 = horizontal, 0 = vertical) as torch does."""
+    xmin, xcnt, k, W, bits = aa_weights(img.shape[axis], n_out)
+    src = np.moveaxis(img, axis, 0).astype(np.int64); out = np.empty((n_out,) + src.shape[1:], np.uint8)
+    for o in range(n_out):
+        acc = np.full(src.shape[1:], 1 << (bits - 1), np.int64)
+        for x in range(xcnt[o]): acc += src[xmin[o] + x] * int(W[o, x])
+        out[o] = np.clip(acc >> bits, 0, 255)
+    return np.moveaxis(out, 0, axis)
+
+def aa_resize(img, w, h):
+    """Horizontal, then vertical; a pass whose size does not change is the identity."""
+    if img.shape[1] != w: img = aa_pass(img, 1, w)
+    if img.shape[0] != h: img = aa_pass(img, 0, h)
+    return img
+
 # ---- llava-next "anyres" (granite4_vision): an overview tile plus a grid of tiles (llama.cpp mtmd_image_preprocessor_granite) ----
 def anyres_grid(w, h, pinpoints):
     """select_best_resolution (llava_uhd, F32 scale): the candidate (W, H) keeping the most source pixels, then the least padding."""
