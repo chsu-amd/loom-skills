@@ -48,6 +48,10 @@ ap.add_argument("--prefill-device", action="append", default=[], metavar="DEVICE
                 help="--prefill-r9700 for any registry device (repeat): a preset `<preset><device preset suffix>` with prefill_capacity N "
                      "(default: cfg['prefill_capacity_device'] {device: N}); --prefill-r9700 N is --prefill-device radeon-r9700=N")
 ap.add_argument("--rows", type=int, default=4, help="initial resident rows (grows on demand); c4 benchmarks need >= 4")
+ap.add_argument("--logprobs", action="store_true",
+                help="loom-serve token log probabilities (LOGITS.md): the card loads the logits readback (llm.logits) and asks "
+                     "loom-serve to report `logprobs` from it (llm.logprobs). Undrafted packages only (--draft none); --rows fixes "
+                     "how many requests of one epoch can report")
 ap.add_argument("--max-tokens", type=int, default=4096, help="default completion length when a request sets none")
 ap.add_argument("--temperature", type=float, default=0.0, help="default sampling temperature when a request sets none (0 = greedy)")
 ap.add_argument("--top-p", type=float, default=1.0, help="default top_p when a request sets none")
@@ -116,6 +120,8 @@ import kb_choices  # noqa: E402
 OWN_R9700 = bool(cfg.get("ple_ngram")) and DRAFT is not None and a.devices is None
 _devices = tuple(a.devices.split(",")) if a.devices else ("strix-halo",) if OWN_R9700 else None
 RESOLVED = kb_choices.apply(cfg, DRAFT["kind"] if DRAFT else None, slug=a.slug, devices=_devices)
+if a.logprobs and (DRAFT or os.environ.get("LLM_LOGITS", "1") == "0"):   # LOGITS.md: the rows are read back after an ordinary (undrafted) epoch
+    sys.exit("--logprobs needs --draft none and the logits readback (choice feature.logits_export)")
 from formats import kernel_context  # noqa: E402
 KERNEL_CONTEXT = kernel_context()   # choice context.kernel_max (KERNEL_CONTEXT): the generated kernels' position cap
 KERNEL_POOL = max(KERNEL_POOL, KERNEL_CONTEXT)
@@ -923,6 +929,7 @@ subs = {
     "@@POS_BYTES@@": str(pos_bytes), "@@PLANES@@": str(2 * kv_layers + qsa_planes(cfg)), "@@BLOCK_BYTES@@": str(16 * pos_bytes),
     "@@RECURRENT_BYTES@@": str(ring_offset(recurrent_bytes) + RING_BYTES),   # recurrent state, then the penalty window's token ring
     "@@LOGIT_REGION@@": "32768", "@@LOGIT_ROW_BYTES@@": str(((cfg["vocab"] + 127) // 128) * 512),   # gen_llm.LOGITS_OFFSET / CHUNKS * 512
+    "@@LOGIT_VOCAB@@": str(cfg["vocab"]), "@@LOGPROBS_PLAIN@@": "false" if DRAFT else "true",   # loom-serve logprobs (LOGITS.md): the row's valid floats; never from a drafted package
     "@@MAX_CONTEXT@@": str(a.context), "@@TERMINAL@@": chat["terminal"], "@@HEX_TERMINAL@@": hx(chat["terminal"]),
     "@@HEX_UNSUPPORTED@@": hx(f"llm requires pooled epochs without MTP, at most 128 shapes and a context of at most {a.context}"),
     "@@HEX_NAME@@": hx(model_id),
@@ -1036,7 +1043,7 @@ for name in ("prepare", "control", "storage", "service"):
     if DRAFT:   # speculative decoding glue (draft/build_draft.py)
         text = {"prepare": lambda t: build_draft.patch_prepare(t, DRAFT, cfg), "storage": lambda t: build_draft.patch_storage(t, cfg, DRAFT),
                 "control": lambda t: build_draft.patch_control(t, cfg, DRAFT)}.get(name, lambda t: t)(text)
-    if name in ("storage", "control", "prepare") and os.environ.get("LLM_LOGITS", "1") == "0":   # choice feature.logits_export off: no logits readback in the package
+    if name in ("storage", "control", "prepare", "service") and os.environ.get("LLM_LOGITS", "1") == "0":   # choice feature.logits_export off: no logits readback in the package
         text = re.sub(r"(?s)\n?[ ]*// logits:begin\n.*?// logits:end\n", "\n", text)
     for k, v in subs.items():
         text = text.replace(k, v)
@@ -1156,7 +1163,8 @@ card = {
         "libraries": ["program/llm.loom"]}},
     "services": {"chat": {"kind": "text", "version": 1}},
     "variants": {"gguf": {"services": {"chat": {
-        "programs": ["source"], "config": {"llm.card": True, **({"llm.logits": False} if os.environ.get("LLM_LOGITS", "1") != "0" else {})},   # llm.logits: key present = the package supports the logits readback (feature.logits_export)
+        "programs": ["source"], "config": {"llm.card": True, **({"llm.logits": bool(a.logprobs)} if os.environ.get("LLM_LOGITS", "1") != "0" else {}),
+                                          **({"llm.logprobs": True} if a.logprobs else {})},   # llm.logits: key present = the package supports the logits readback (feature.logits_export)
         "parameters": {"model": {"files": [{"path": f"parameter/{os.path.basename(p)}", "format": "safetensors" if SAFETENSORS else "gguf"} for p in GGUF_PARTS]}},   # the variant key stays "gguf" (card tooling addresses it)
         "tokenizers": {"text": "tokenizer.json"}}}}},
     "presets": {"chat": {"service": "chat", "variant": "gguf", "programs": "source", "execution": {
