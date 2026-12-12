@@ -296,6 +296,12 @@ if os.path.exists(os.path.join(gen, "phead_main")):   # draft.propose.head_piece
 # request (503) at the memory_bytes printed here, on a fresh server.
 # memory.workspace_scratch_x (WORKSPACE_SCRATCH_X, default 1): N x that scratch, for packages whose serving charge outgrows one copy
 workspace = int(os.environ.get("WORKSPACE_SCRATCH_X", "1") or 1) * program_scratch(os.path.join(pkg, "program", "llm.loom"), a.prefill, a.rows) + 3 * 2**30
+# vision.window (VISION_WINDOW > 1): the image projections of queued requests run beside text epochs and the workspace
+# keeps the slabs of both. Qwen3.5-2B fine-tune, Strix Halo, 12 rows, window 16, 12 requests in flight: 4.4 -> 10.4 GB
+# of workspace committed, 12.1 -> 19.3 GB in all. Below that, answers lose their tail (finish_reason length at max_tokens)
+# and then every request gets 503 'model residency is waiting for capacity': the measured 6 GiB and 3 GiB over it.
+if cfg.get("vision") and int(os.environ.get("VISION_WINDOW", "1") or 1) > 1:
+    workspace += 9 * 2**30
 
 native = cfg.get("context_length") or 32768
 if native > KERNEL_CONTEXT and not a.context:
