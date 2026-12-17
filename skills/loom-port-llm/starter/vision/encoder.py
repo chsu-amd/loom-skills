@@ -132,6 +132,16 @@ def two_planes(c):
     a video's frame pair. Qwen3-VL from a checkpoint (layout hf3d, both taps in one tensor); a still image is its plane twice."""
     return c.get("family") == "qwen3vl_merger" and c.get("patch_layout") == "hf3d"
 
+def hf_preprocess(c):
+    """Choice vision.preprocess = hf-bilinear (VISION_PREPROCESS): the size rule and the resize of transformers' Qwen3-VL
+    processors with resample 2 (preprocess.hf_target_size, aa_resize) instead of llama.cpp's."""
+    mode = os.environ.get("VISION_PREPROCESS", "")
+    if mode not in ("", "hf-bilinear"):
+        raise SystemExit(f"STOP: VISION_PREPROCESS={mode} is not a preprocessing rule (hf-bilinear, or unset for the family's default)")
+    if mode and c.get("family") != "qwen3vl_merger":
+        raise SystemExit(f"STOP: VISION_PREPROCESS={mode} is written for qwen3vl_merger, not {c.get('family')}")
+    return bool(mode)
+
 class Plan:
     """Ordered launches over named buffers. Buffers: dict name -> (rows_expr, width, dtype). Weights by tensor name."""
     def __init__(s, c):

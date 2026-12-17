@@ -72,6 +72,17 @@ chat request ──► control.loom (text)                       image component
   same rule in the control program (it decides N before any pixels are decoded), and `vision_control.loom`
   re-checks it. Resize is Pillow's separable fixed-point filter (bicubic a=-0.5, Lanczos-3) computed on the
   device; F32 coefficients put about 0.2% of pixels 1 off (no visible effect, prompt tokens unchanged).
+- **transformers' rule instead** (`VISION_PREPROCESS=hf-bilinear`, choice `vision.preprocess`, `qwen3vl_merger`
+  only): for a deployment whose reference runs transformers' Qwen3-VL processors with resample 2. Size:
+  `preprocess.hf_target_size` is their `smart_resize` (an image 65536 to 16777216 pixels; a clip 4096 to
+  25165824 pixels over its sampled frames, so `@vision_geometry` also takes the clip's frame count), then
+  the build's token maximum by the same rule. Resize: torch's antialiased bilinear on uint8
+  (`preprocess.aa_resize`; Pillow's bilinear gives other bytes): F64 coefficients, and the fixed-point
+  precision of each pass (14 to 22 bits, `@vision_aa_precision`) in header words 8 and 9, so the device's
+  bytes are the reference's (`vision/tests/test_resize_hdr.py`). A two-plane build's card carries the
+  processors' frame sampling (`llm.video_sample_fps` 2, `llm.video_min_frames` 4, `llm.video_max_frames`
+  768) for a server that samples a video file. Not written: resample 3 (the processors' default), the video
+  processor's `cap_pixels_per_frame`, their errors (an aspect ratio above 200 and a 1-frame clip get a size).
 - **Like llama.cpp's stb_image**: EXIF orientation is ignored and alpha is dropped (not composited).
 - **Chat**: llama-server joins text parts with "\n" and none next to an image, then expands each image to
   `img_begin` + embeddings + `img_end` (`add_vision.MARKERS`, from `tools/mtmd/mtmd.cpp`). Kits whose chat

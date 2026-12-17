@@ -39,7 +39,10 @@ def patch_control(text, custom_chat, vcfg, vc):
         geo = GCV.geometry_minicpm(vc["tile"], vc["align"], vc["max_slices"]); extra_meta = GCV.MCV_META
     else:
         F = PP.FAMILY[fam]; extra_meta = ()
-        geo = GCV.geometry(fam, vc["patch"], F["merge"], F["tokens"][0], max_tokens(F), F["half_even"])
+        if EN.hf_preprocess(vc):   # transformers' size rules; the token maximum stays the build's
+            geo = GCV.geometry_hf(vc["patch"], F["merge"], max_tokens(F))
+        else:
+            geo = GCV.geometry(fam, vc["patch"], F["merge"], F["tokens"][0], max_tokens(F), F["half_even"])
     fn = "generic_chat_message" if custom_chat else "chat_message"
     # 1. content: text parts + image markers (llama.cpp's join) instead of text-only parts
     text = _sub(text, '''  %raw_text = scf.if %has_parts -> (buffer) {
@@ -171,7 +174,8 @@ func.def public @chat_end(%state: i64) -> (buffer, i64) {{
     video = EN.two_planes(vc)
     if video:   # a video's frames count against the same bound (transformers' Qwen3-VL video processor: at most 768 frames)
         text = _sub(text, "  %maximum_count = scalar.constant 4 : i64", "  %maximum_count = scalar.constant 768 : i64")
-    text += GCV.chat_lib(vcfg["img_begin"], vcfg["img_end"], geo, extra_meta, vcfg.get("img_tag"), video=video)
+    text += GCV.chat_lib(vcfg["img_begin"], vcfg["img_end"], geo, extra_meta, vcfg.get("img_tag"), video=video,
+                         frames_arg=EN.hf_preprocess(vc))
     if vcfg.get("mrope"):
         text = mrope_control(text, vc["align"] if fam == EN.MINICPM else vc["patch"] * F["merge"],
                              canvas_align=vc["align"] if fam == EN.MINICPM else 0)
@@ -233,6 +237,8 @@ def write_component(pkg, card, vcfg, vc, max_rows=None):
     card["services"]["chat"]["components"] = {"image": {"version": 1}}
     svc = card["variants"]["gguf"]["services"]["chat"]
     svc["parameters"]["vision"] = {"files": files}
+    if EN.hf_preprocess(vc) and EN.two_planes(vc):   # a server that samples a video file takes the processors' rule from the card
+        svc["config"].update({"llm.video_sample_fps": 2, "llm.video_min_frames": 4, "llm.video_max_frames": 768})
     return card
 
 
