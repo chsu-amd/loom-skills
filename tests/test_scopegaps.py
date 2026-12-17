@@ -137,11 +137,14 @@ class Migration(unittest.TestCase):
         table = json.loads((ROOT / ".github" / "devlab" / "r9700_fit.json").read_text())
         self.assertFalse([r["slug"] for r in table if "ctx_cap" in r or "r9700_execution" in r], "the table holds data only")
 
+    NOT_FLEET = {"qwen3.5-2b-ft-loom"}   # nodes of packages that are not published: a fine-tune built from local safetensors
+
     def test_every_model_node_is_a_fleet_model_with_evidence(self):
         manifest = json.loads((ROOT / "fleet" / "manifest.json").read_text())["models"]
         for d in sorted((KB / "model").iterdir()):
             node = json.loads((d / "scope.json").read_text())
-            self.assertIn(d.name, manifest)
+            if d.name not in self.NOT_FLEET:
+                self.assertIn(d.name, manifest)
             self.assertEqual(node["match"], {"slug": [d.name]})
             self.assertTrue((d / "README.md").is_file())
         self.assertEqual(resolve.lint(str(KB)), [])
