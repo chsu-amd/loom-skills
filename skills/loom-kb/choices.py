@@ -910,6 +910,11 @@ CHOICE("moe.route.unroll", "int", 4, "MOE_ROUTE_U", doc="Experts per wave scored
 CHOICE("moe.route.tokens_per_wg", "int", 0, "ROUTE_TR", doc="Router tokens per workgroup (0: the largest of 1/2/4/8 whose LDS fits 48 KiB).",
        **_MO)
 CHOICE("moe.fold", "bool", True, "MOE_FOLD", doc="Fold the routing weights into the expert matvec.", **_MO)
+CHOICE("moe.prefill.minicpm5_live_stores", "bool", False, "MINICPM5_R9700",
+       kernels=["g_moe_gdn_q4_k_k512_rdna4", "g_moe_gdn_q6_k_k512_rdna4"], rows=ROWS_PREFILL,
+       devices=["rdna4"], per_target=True, from_pr="gen_moe.py",
+       doc="MiniCPM5 15B Q4_K_M on R9700: empty waves skip the final f32 down-projection stores after the last barrier. "
+           "Requires moe.prefill.skip_empty and the scaled f32 path.")
 CHOICE("moe.prefill.skip_empty", "bool", True, "MOE_SKIP_EMPTY", doc="Waves of empty expert tiles exit early.", **_MO)
 CHOICE("moe.prefill.prefetch", "bool", True, "MOE_PREFETCH", doc="Stage prefetch in the grouped expert GEMMs.", **_MO)
 _DS2 = dict(kits=["deepseek2"], rows=ROWS_PREFILL, from_pr="joyai-pfgemm")   # deepseek2 example kit (JoyAI-LLM-Flash campaign, PR #1361)

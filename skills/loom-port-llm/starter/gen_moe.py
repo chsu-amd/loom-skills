@@ -1752,6 +1752,23 @@ def _f16o_out(text, name, mode):
     return text
 
 
+def live_down_stores(text):
+    """Skip the final stores of empty 16-row waves in a grouped down tile.
+
+    The combine reads only assigned rows through pos. The gate/up output is
+    different: row scaling consumes padded rows too. Keep all workgroup
+    barriers and the scale exchange outside the wave-local condition.
+    """
+    if "%wave_live =" not in text:
+        return text
+    head, first, tail = text.partition("  vector.fragment.store<result>")
+    assert first and "kernel.barrier" not in tail
+    stores, end, rest = tail.partition("  }\n  kernel.return")
+    assert end and "vector.fragment.store<result>" in stores
+    guarded = "\n".join("  " + line for line in (first + stores).splitlines())
+    return head + "  scf.if %wave_live {\n" + guarded + "\n  }\n" + end + rest
+
+
 def grouped_gemm(fmt, mode, N, K, E, KU, gemm_fn, fused=False, bias=False, act=None):
     """64x64-tile WMMA GEMM over the bucketed rows of one expert per row tile (rows = max_tiles*64).
     mode 'swiglu' (gate/up): A rows gathered from x16[token = rowmap/KU]; 'store' (down): A = sorted rows.
@@ -1856,7 +1873,14 @@ def grouped_gemm(fmt, mode, N, K, E, KU, gemm_fn, fused=False, bias=False, act=N
     if f16_chain() and not bias and not act:
         text = _f16o_out(text, name, mode).replace(f'export("{name}") @{name}(', f'export("{name}_f16o") @{name}_f16o(', 1)
     import gen_gemm_rdna4
-    return text + "\n" + gen_gemm_rdna4.twin(text) if gen_gemm_rdna4.enabled() else text   # the gfx12 twin K_rdna4 beside K
+    if not gen_gemm_rdna4.enabled():
+        return text
+    twin = gen_gemm_rdna4.twin(text)
+    if (os.environ.get("MINICPM5_R9700") == "1" and mode == "store" and not f16_chain()
+            and (N, K, E, KU) == (2048, 512, 160, 16)
+            and fmt in ("q4_k", "q6_k") and not bias and not act):
+        twin = live_down_stores(twin)
+    return text + "\n" + twin
 
 
 def combine_sorted(H, KU, acc=False):
