@@ -1,0 +1,206 @@
+// MiniCPM5 uses quoted attributes and CDATA. Convert complete calls to
+// tools.parse_xml so schema typing stays with the same host parser.
+global.rodata.def @mc_func = bytes("3c66756e6374696f6e206e616d653d22")
+global.rodata.def @mc_param = bytes("3c706172616d206e616d653d22")
+global.rodata.def @mc_end = bytes("223e")
+global.rodata.def @mc_close = bytes("3c2f66756e6374696f6e3e")
+global.rodata.def @mc_pclose = bytes("3c2f706172616d3e")
+global.rodata.def @mc_cd = bytes("3c215b43444154415b")
+global.rodata.def @mc_ce = bytes("5d5d3e3c2f706172616d3e")
+global.rodata.def @mc_lt = bytes("3c")
+global.rodata.def @mc_amp = bytes("26")
+global.rodata.def @mc_gt = bytes("3e")
+global.rodata.def @mc_cend = bytes("5d5d3e")
+global.rodata.def @mc_unsafe = bytes("3c2f706172616d657465723e")
+global.rodata.def @mc_bad = bytes("21")
+
+func.def @mc_contains(%text: buffer, %marker: buffer) -> (i1) {
+  %zero = index.constant 0 : offset
+  %len = buffer.length %text
+  %at = func.call @find(%text, %zero, %len, %marker) : (buffer, offset, offset, buffer) -> (offset)
+  %found = index.cmp ult, %at, %len : offset
+  func.return %found : i1
+}
+
+func.def @mc_history(%value: buffer) -> (buffer) {
+  %lt = global.load @mc_lt : buffer
+  %amp = global.load @mc_amp : buffer
+  %nl = global.load @newline : buffer
+  %a = func.call @mc_contains(%value, %lt) : (buffer, buffer) -> (i1)
+  %b = func.call @mc_contains(%value, %amp) : (buffer, buffer) -> (i1)
+  %c = func.call @mc_contains(%value, %nl) : (buffer, buffer) -> (i1)
+  %ab = scalar.ori %a, %b : i1
+  %quote = scalar.ori %ab, %c : i1
+  %result = scf.if %quote -> (buffer) {
+    %start = global.load @mc_cd : buffer
+    %end = global.load @mc_cend : buffer
+    %empty = global.load @empty : buffer
+    %escaped = func.call @join4(%start, %value, %end, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+    scf.yield %escaped : buffer
+  } else {
+    scf.yield %value : buffer
+  }
+  func.return %result : buffer
+}
+
+// Consume one parameter including its closing tag. Do not reinterpret a
+// delimiter embedded in a value as host markup.
+func.def @mc_value(%text: buffer, %pos: offset) -> (offset, buffer, i1) {
+  %cd = global.load @mc_cd : buffer
+  %ce = global.load @mc_ce : buffer
+  %end = global.load @mc_pclose : buffer
+  %bad = global.load @mc_unsafe : buffer
+  %empty = global.load @empty : buffer
+  %len = buffer.length %text
+  %wrap = func.call @starts_at(%text, %pos, %cd) : (buffer, offset, buffer) -> (i1)
+  %prefix = scf.select %wrap, %cd, %empty : buffer
+  %suffix = scf.select %wrap, %ce, %end : buffer
+  %skip = buffer.length %prefix
+  %size = buffer.length %suffix
+  %begin = index.add %pos, %skip : offset
+  %stop = func.call @find(%text, %begin, %len, %suffix) : (buffer, offset, offset, buffer) -> (offset)
+  %hit = index.cmp ult, %stop, %len : offset
+  %v = func.call @slice(%text, %begin, %stop) : (buffer, offset, offset) -> (buffer)
+  %unsafe = func.call @mc_contains(%v, %bad) : (buffer, buffer) -> (i1)
+  %false = scalar.constant false : i1
+  %valid = scf.select %unsafe, %false, %hit : i1
+  %after = index.add %stop, %size : offset
+  func.return %after, %v, %valid : offset, buffer, i1
+}
+
+func.def @mc_tag(%text: buffer, %pos: offset, %param: i1) -> (offset, buffer, i1) {
+  %func_open = global.load @mc_func : buffer
+  %param_open = global.load @mc_param : buffer
+  %prefix = scf.select %param, %param_open, %func_open : buffer
+  %empty = global.load @empty : buffer
+  %end = global.load @mc_end : buffer
+  %gt = global.load @mc_gt : buffer
+  %len = buffer.length %text
+  %false = scalar.constant false : i1
+  %match = func.call @starts_at(%text, %pos, %prefix) : (buffer, offset, buffer) -> (i1)
+  %skip = buffer.length %prefix
+  %begin = index.add %pos, %skip : offset
+  %stop = func.call @find(%text, %begin, %len, %end) : (buffer, offset, offset, buffer) -> (offset)
+  %hit = index.cmp ult, %stop, %len : offset
+  %ok = scalar.andi %match, %hit : i1
+  %p, %part, %valid = scf.if %ok -> (offset, buffer, i1) {
+    %name = func.call @slice(%text, %begin, %stop) : (buffer, offset, offset) -> (buffer)
+    %unsafe = func.call @mc_contains(%name, %gt) : (buffer, buffer) -> (i1)
+    %n = buffer.length %end
+    %after = index.add %stop, %n : offset
+    %open = global.load @xml_call_open : buffer
+    %key = global.load @xml_parameter_open : buffer
+    %start = scf.select %param, %key, %open : buffer
+    %delim = global.load @xml_tag_end : buffer
+    %head = func.call @join4(%start, %name, %delim, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+    %q, %s, %complete = scf.if %param -> (offset, buffer, i1) {
+      %r, %value, %found = func.call @mc_value(%text, %after) : (buffer, offset) -> (offset, buffer, i1)
+      %close = global.load @xml_parameter_close : buffer
+      %pair = func.call @join4(%head, %value, %close, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+      scf.yield %r, %pair, %found : offset, buffer, i1
+    } else {
+      scf.yield %after, %head, %hit : offset, buffer, i1
+    }
+    %safe = scf.select %unsafe, %false, %complete : i1
+    scf.yield %q, %s, %safe : offset, buffer, i1
+  } else {
+    scf.yield %len, %empty, %false : offset, buffer, i1
+  }
+  func.return %p, %part, %valid : offset, buffer, i1
+}
+
+func.def @mc_xml(%text: buffer) -> (buffer) {
+  %zero = index.constant 0 : offset
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+  %len = buffer.length %text
+  %empty = global.load @empty : buffer
+  %bad = global.load @mc_bad : buffer
+  %close = global.load @mc_close : buffer
+  %end = global.load @xml_call_close : buffer
+  %stop, %result, %inside, %ok = scf.while(%i = %zero : offset, %out = %empty : buffer, %in_call = %false : i1, %valid = %true : i1) -> (offset, buffer, i1, i1) {
+    %pos = func.call @skip_space(%text, %i, %len) : (buffer, offset, offset) -> (offset)
+    %more = index.cmp ult, %pos, %len : offset
+    %advance = scalar.andi %more, %valid : i1
+    scf.condition %advance, %pos, %out, %in_call, %valid : i1, offset, buffer, i1, i1
+  } do(%pos: offset, %out: buffer, %in_call: i1, %valid: i1) {
+    %at_end = func.call @starts_at(%text, %pos, %close) : (buffer, offset, buffer) -> (i1)
+    %finish = scalar.andi %in_call, %at_end : i1
+    %p, %s, %v = scf.if %finish -> (offset, buffer, i1) {
+      %size = buffer.length %close
+      %after = index.add %pos, %size : offset
+      scf.yield %after, %end, %true : offset, buffer, i1
+    } else {
+      %q, %part, %good = func.call @mc_tag(%text, %pos, %in_call) : (buffer, offset, i1) -> (offset, buffer, i1)
+      scf.yield %q, %part, %good : offset, buffer, i1
+    }
+    %next = scf.select %v, %p, %len : offset
+    %open = scf.select %finish, %false, %true : i1
+    %joined = func.call @join(%out, %s) : (buffer, buffer) -> (buffer)
+    scf.yield %next, %joined, %open, %v : offset, buffer, i1, i1
+  }
+  %good = scf.select %inside, %false, %ok : i1
+  %xml = scf.select %good, %result, %bad : buffer
+  func.return %xml : buffer
+}
+
+// MiniCPM5 prints container-valued arguments with Jinja's Python spelling.
+// Scan the already compacted, valid JSON and leave words inside strings alone.
+global.rodata.def @mc_single = bytes("27")
+global.rodata.def @mc_double = bytes("22")
+
+func.def @mc_nested(%raw: buffer) -> (buffer) {
+  %text = func.call @json_spaced(%raw) : (buffer) -> (buffer)
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : offset
+  %four = index.constant 4 : offset
+  %five = index.constant 5 : offset
+  %quote = scalar.constant 34 : i32
+  %len = buffer.length %text
+  %cap = index.add %len, %len : offset
+  %out = buffer.alloca<private> align(1) %cap : buffer
+  %t = global.load @json_true : buffer
+  %f = global.load @json_false : buffer
+  %n = global.load @json_null : buffer
+  %end, %size = scf.while(%p = %zero : offset, %w = %zero : offset) -> (offset, offset) {
+    %more = index.cmp ult, %p, %len : offset
+    scf.condition %more, %p, %w : i1, offset, offset
+  } do(%p: offset, %w: offset) {
+    %byte = buffer.load.i8.u %text[%p]
+    %string = scalar.cmpi eq, %byte, %quote : i32
+    %next, %part = scf.if %string -> (offset, buffer) {
+      %begin = index.add %p, %one : offset
+      %stop = func.call @string_end(%text, %begin, %len) : (buffer, offset, offset) -> (offset)
+      %count = index.sub %stop, %begin : offset
+      %origin = index.cast %begin : offset to i64
+      %length = index.cast %count : offset to i64
+      %value = func.call @json_key(%text, %origin, %length) : (buffer, i64, i64) -> (buffer)
+      %apostrophe = global.load @mc_single : buffer
+      %double = global.load @mc_double : buffer
+      %single_in = func.call @mc_contains(%value, %apostrophe) : (buffer, buffer) -> (i1)
+      %double_in = func.call @mc_contains(%value, %double) : (buffer, buffer) -> (i1)
+      %false = scalar.constant false : i1
+      %use_double = scf.select %double_in, %false, %single_in : i1
+      %after = index.add %stop, %one : offset
+      %original = func.call @slice(%text, %p, %after) : (buffer, offset, offset) -> (buffer)
+      %quoted = func.call @py_quote(%value) : (buffer) -> (buffer)
+      %word = scf.select %use_double, %original, %quoted : buffer
+      scf.yield %after, %word : offset, buffer
+    } else {
+      %true_at = func.call @starts_at(%text, %p, %t) : (buffer, offset, buffer) -> (i1)
+      %null_at = func.call @starts_at(%text, %p, %n) : (buffer, offset, buffer) -> (i1)
+      %false_at = func.call @starts_at(%text, %p, %f) : (buffer, offset, buffer) -> (i1)
+      %short = scalar.ori %true_at, %null_at : i1
+      %step = scf.select %short, %four, %one : offset
+      %width = scf.select %false_at, %five, %step : offset
+      %after = index.add %p, %width : offset
+      %token = func.call @slice(%text, %p, %after) : (buffer, offset, offset) -> (buffer)
+      %word = func.call @py_literal(%token) : (buffer) -> (buffer)
+      scf.yield %after, %word : offset, buffer
+    }
+    %written = func.call @tool_append(%out, %w, %part) : (buffer, offset, buffer) -> (offset)
+    scf.yield %next, %written : offset, offset
+  }
+  %value = func.call @slice(%out, %zero, %size) : (buffer, offset, offset) -> (buffer)
+  func.return %value : buffer
+}

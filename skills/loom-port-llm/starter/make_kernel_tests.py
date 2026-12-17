@@ -4543,6 +4543,13 @@ if cfg.get("moe") and os.environ.get("MOE_TESTS", "1") == "1":
             wts = wts / np.maximum(wts.sum(-1, keepdims=True), 6.103515625e-05)
         wts = wts * M.get("scale", 1.0)
         ss = np.sort(sel, -1)[:, ::-1]
+        if M["gating"] == 2 and M["probs_bias"] and KU == 16:
+            # MiniCPM5 adds a large common offset (~255) for selection only.
+            # Compare gaps on the unit sigmoid scale. Also avoid f32 ties
+            # anywhere in the ordered winners. Never change the reference.
+            gaps = -np.diff(ss[:, :KU + 1], axis=1)
+            safe = gaps.min(axis=1) > 4 * np.spacing(np.abs(ss[:, 0].astype(np.float32)))
+            return ids, wts, np.where(safe, gaps[:, -1], 0.0)
         rel = (ss[:, KU - 1] - ss[:, KU]) / np.maximum(np.abs(ss[:, KU - 1]), 1e-30)   # k-th vs (k+1)-th, relative
         return ids, wts, rel
     def clear_tokens(t):
@@ -4621,7 +4628,8 @@ if cfg.get("moe") and os.environ.get("MOE_TESTS", "1") == "1":
                          ("_sg", sgv.astype(np.float32))] + ([("_wts_s", wts_s.astype(np.float32))] if DSC else []):
                 save(tag + sfx + n, a)
             routed_scale[sfx] = float(np.abs(yref).mean())
-            print(f"moe test layer {li}{sfx}: t={t} ids[0] {ids[0].tolist()} min relative score gap k/k+1 {rel.min():.3g}")
+            metric = "selection margin" if KU == 16 else "relative score gap"
+            print(f"moe test layer {li}{sfx}: t={t} ids[0] {ids[0].tolist()} min {metric} k/k+1 {rel.min():.3g}")
             return ids, wts
         wr_t, wsg_t = ty(wr_raw), (ty(wsg_raw) if SHG else "")
         gt, dt_ = ty(raw(b + GN)), ty(raw(b + "ffn_down_exps.weight"))
@@ -4883,7 +4891,8 @@ if cfg.get("moe") and os.environ.get("MOE_TESTS", "1") == "1":
 }}
 """)
     # g_moe_combine_sorted alone: padding tokens (every pos -1) and single dead assignments read no expert row
-    t, cr = 37, 512
+    t = 37
+    cr = max(512, ((t * KU + 127) // 128) * 128)
     c_pos = rng.permutation(cr)[:t * KU].astype(np.int32).reshape(t, KU); c_pos[[0, 9]] = -1; c_pos[12, KU - 1] = -1
     c_w, c_sg = rng.random((t, KU)).astype(np.float32), rng.random(t).astype(np.float32)
     c_ys, c_y0 = rng.standard_normal((cr, H)).astype(np.float32), rng.standard_normal((t, H)).astype(np.float32)

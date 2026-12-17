@@ -673,6 +673,10 @@ def derive(template_text, bos="", eos=""):
         chat["call_arguments_key"] = turn[key_at:turn.index('"', key_at)]
     elif '{"name": "get_weather"' in turn:
         chat["call_format"] = "hermes"
+    elif '<function name="get_weather">' in turn:
+        chat["call_format"] = "minicpm_xml"
+        chat["nonspecial_tokens"] = ["<function", "</function>", "<param", "</param>", "<think>", "</think>"]
+        chat["call_scalars_python"] = True
     elif "<function=get_weather>" in turn:
         chat["call_format"] = "qwen_xml"
     elif "get_weather<arg_key>" in turn:
@@ -692,6 +696,15 @@ def derive(template_text, bos="", eos=""):
         else:
             start2 = two.index('{"name": "search"', end1)
             chat["call_separator"], end2 = two[end1:start2], start2 + len(render_call(chat, CALL2))
+    elif chat["call_format"] == "minicpm_xml":
+        chat["calls_open"] = chat["calls_close"] = chat["call_end"] = ""
+        chat["call_marker"] = '<function name="'
+        start1 = two.index(chat["call_marker"], two.index("ASSTPROBE1"))
+        chat["content_call_separator"] = two[two.index("ASSTPROBE1") + len("ASSTPROBE1"):start1]
+        end1 = start1 + len(render_call(chat, CALL1))
+        start2 = two.index(chat["call_marker"], end1)
+        chat["call_separator"] = two[end1:start2]
+        end2 = start2 + len(render_call(chat, CALL2))
     elif chat["call_format"] != "pythonic":
         chat["calls_open"] = chat["calls_close"] = chat["call_end"] = ""
         start1 = two.index("<tool_call>", two.index("ASSTPROBE1"))
@@ -973,6 +986,14 @@ def render_call(chat, call):
     # tojson: nested values spaced; `| string` of a scalar: Python's True/False/None (call_scalars_python)
     val = lambda v: v if isinstance(v, str) else py_value(v) if chat.get("call_scalars_python") and not isinstance(v, (dict, list)) \
         else json.dumps(v, ensure_ascii=False)
+    if chat["call_format"] == "minicpm_xml":
+        def param(v):
+            if isinstance(v, str) and any(c in v for c in "<&\n"):
+                return "<![CDATA[" + v + "]]>"
+            return str(v)
+        return ('<function name="' + call["name"] + '">'
+                + "".join(f'<param name="{k}">{param(v)}</param>' for k, v in args.items())
+                + "</function>")
     if chat["call_format"] == "qwen_xml":
         return ("<tool_call>\n<function=" + call["name"] + ">\n"
                 + "".join(f"<parameter={k}>\n{val(v)}\n</parameter>\n" for k, v in args.items())
@@ -1085,11 +1106,13 @@ def client_json_results(chat):
 def client_argument_results(T, chat):
     """verify() entries: a history call prints like the template's tojson of the parsed arguments (what llama.cpp renders)
     whatever JSON text the client sent them as. Generic call formats only (a kit's own format wraps simulate())."""
-    if chat["call_format"] not in ("hermes", "qwen_xml", "glm", "json", "pythonic"):
+    if chat["call_format"] not in ("hermes", "qwen_xml", "glm", "json", "pythonic", "minicpm_xml"):
         return []
     msgs = lambda args: [{"role": "user", "content": "Search"}, calls_msg("", [{"name": NESTED_CALL["name"], "arguments": args}]),
                          {"role": "tool", "tool_call_id": "call_0", "content": "ok"}]
-    want = T.render(msgs(NESTED_CALL["arguments"]), tools=TOOLS, gen=True)
+    # MiniCPM5 emits no think header at all when the switch is omitted.
+    kw = {"enable_thinking": chat["thinking_default"]} if chat["call_format"] == "minicpm_xml" else {}
+    want = T.render(msgs(NESTED_CALL["arguments"]), tools=TOOLS, gen=True, **kw)
     think_open = chat.get("think_open", "") if chat["thinking"] != "never" else ""
     bad = [i for i, ser in enumerate(client_serializations(NESTED_CALL["arguments"]))
            if simulate(chat, msgs(ser), TOOLS, gen=True) not in (want, want + think_open)]   # compare(): the deliberate think_open
@@ -1108,7 +1131,7 @@ def verify(template_text, chat, bos="", eos=""):
         if chat["call_format"] == "json" else \
         [("typed arguments", [{"role": "user", "content": "Typed"}, calls_msg("", [TYPED_CALL, NESTED_CALL]),
                               {"role": "tool", "tool_call_id": "call_0", "content": "ok"}], TOOLS)] \
-        if chat["call_format"] in ("hermes", "qwen_xml", "glm") else []
+        if chat["call_format"] in ("hermes", "qwen_xml", "glm", "minicpm_xml") else []
     if chat.get("user_prefix_parts") is not None:   # text-part list content (derive found it prints bare)
         extra.append(("part-list content", [{"role": "user", "content": [{"type": "text", "text": "Look at"}, {"type": "text", "text": " this"}]},
                                             {"role": "assistant", "content": [{"type": "text", "text": "Seen."}]},

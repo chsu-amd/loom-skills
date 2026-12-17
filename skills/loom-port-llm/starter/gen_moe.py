@@ -113,12 +113,20 @@ def scaled(v, ind, scale):
     return "" if scale == 1.0 else f"\n{ind}%{v}_k = scalar.constant {float(scale)!r} : f32\n{ind}%{v}s = scalar.mulf %{v}, %{v}_k : f32"
 
 
+def check_router_shape(H, E, KU, gating, norm, bias, wty):
+    # The existing loops and buffers are sized by KU. Only admit the larger
+    # shape verified for the normalized sigmoid router with selection bias.
+    top16 = (E, KU, H, gating, norm, bias, wty) == (160, 16, 2048, 2, True, True, "f32")
+    if E % 8 or not 0 < E <= 256 or not (0 < KU <= 8 or top16):
+        raise ValueError(f"unsupported router shape: H={H}, experts={E}, top-k={KU}")
+
+
 def route_decode(H, E, KU, gating, norm, bias, wty="f32", scale=1.0):
     """Decode-shaped epochs (t < 64): one workgroup per token. Router logits (f32 or bf16 weights) into LDS, then a
     parallel top-k: one thread per expert, KU rounds of workgroup max/min-index reductions (flint_router_topk pattern).
     Each lane reads 32-value chunks: few, wide loads in flight, which suits one latency-bound workgroup."""
     HG = H // 32
-    assert E % 8 == 0 and E <= 256 and KU <= 8
+    check_router_shape(H, E, KU, gating, norm, bias, wty)
     EPW = E // 8
     load = (f"""      %wraw = vector.load %w_view[%e, %bg, %c0] : view<{E}x{HG}x32xbf16> -> vector<32xbf16>
       %wv = vector.extf %wraw : vector<32xbf16> to vector<32xf32>""" if wty == "bf16" else
@@ -469,7 +477,8 @@ def route_prefill(H, E, KU, gating, norm, bias, wty="f32", scale=1.0):
     (ties: lowest index), no workgroup barriers. The winners' weights stay in registers (see README: a global
     write/read-back of them raced)."""
     HG = H // 32
-    assert E % 8 == 0 and E <= 256 and KU <= 8 and H % 32 == 0
+    assert H % 32 == 0
+    check_router_shape(H, E, KU, gating, norm, bias, wty)
     assert gating in (1, 2, 3) and not (gating == 1 and bias), f"expert gating {gating} (bias {bias}): 1 softmax, 2 sigmoid, 3 softmax of the picked"
     if gating == 3:
         return _softmax_weight_prefill(route_prefill(H, E, KU, 2, False, bias, wty), KU)

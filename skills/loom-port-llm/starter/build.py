@@ -853,6 +853,28 @@ def patch_tools_xml(text):
     return text + open(os.path.join(HERE, "templates", "control_xml.loom"), encoding="utf-8").read()
 
 
+def patch_minicpm(text):
+    """MiniCPM5 renders quoted attributes. Keep the shared host XML grammar."""
+    for var, old, new in (("xml_open", "xml_call_open", "mc_func"), ("tag_end", "xml_tag_end", "mc_end"),
+                          ("xml_key", "xml_parameter_open", "mc_param"),
+                          ("xml_value_close", "xml_parameter_close", "mc_pclose"),
+                          ("xml_close", "xml_call_close", "mc_close")):
+        # Only history uses this spelling. The output adapter emits host XML.
+        text = sub(text, f"    %{var} = global.load @{old} : buffer",
+                   f"    %{var} = global.load @{new} : buffer")
+    text = sub(text, "%decoded = func.call @json_key(%compacted, %value_begin, %value_length) : (buffer, i64, i64) -> (buffer)\n        scf.yield %decoded : buffer",
+               "%decoded = func.call @json_key(%compacted, %value_begin, %value_length) : (buffer, i64, i64) -> (buffer)\n"
+               "        %quoted = func.call @mc_history(%decoded) : (buffer) -> (buffer)\n        scf.yield %quoted : buffer")
+    nested = "          %spaced = func.call @json_spaced(%raw) : (buffer) -> (buffer)\n          scf.yield %spaced : buffer\n        } else {\n          // `| string`"
+    text = sub(text, nested, nested.replace("@json_spaced", "@mc_nested"))
+    text = sub(text, '  %close = global.load @call_close : buffer\n', '  %close = global.load @mc_close : buffer\n')
+    text = sub(text, "        scf.yield %complete : buffer\n      }\n      %records = func.call @parse_xml",
+               "        %adapted = func.call @mc_xml(%complete) : (buffer) -> (buffer)\n"
+               "        scf.yield %adapted : buffer\n      }\n      %records = func.call @parse_xml")
+    with open(os.path.join(HERE, "templates", "control_minicpm.loom"), encoding="utf-8") as source:
+        return text + "\n" + source.read()
+
+
 def patch_no_tools(text):
     """control.loom for a chat-only block (chat_probe.CHAT_ONLY, call_format "none": the template ignores tools):
     chat_begin renders a request's tools as the template does (not at all) and parse_tools never parses a call.
@@ -916,7 +938,7 @@ def chat_variants(text):
 
 
 B = lambda v: "true" if v else "false"
-CALL_FORMATS = {"none": 0, "hermes": 1, "qwen_xml": 2, "glm": 3, "pythonic": 4, "json": 5}   # none: chat-only (patch_no_tools); json: patch_json_chat
+CALL_FORMATS = {"minicpm_xml": 2, "none": 0, "hermes": 1, "qwen_xml": 2, "glm": 3, "pythonic": 4, "json": 5}   # none: chat-only (patch_no_tools); json: patch_json_chat
 # A chat format the generic control functions can't express (Glimmer's ATEM channels, Gemma 4): the kit
 # ships chat/<call_format>.loom, whose public chat functions replace the generic ones (renamed
 # @generic_<fn>, still callable), and optionally chat/<call_format>_rodata.json with its string constants.
@@ -973,6 +995,8 @@ subs = {
 }
 for name in ("prepare", "control", "storage", "service"):
     text = open(os.path.join(HERE, "templates", name + ".loom"), encoding="utf-8").read()
+    if name == "control" and chat["call_format"] == "minicpm_xml":
+        text = patch_minicpm(text)
     if name == "control" and instructions:
         text = patch_reasoning_instructions(text)
     if name == "control" and chat.get("system_lead"):

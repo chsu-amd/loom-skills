@@ -94,7 +94,7 @@ if layer_heads:
     cfg["layer_heads"] = layer_heads[:L]
     print(f"query heads per layer: {sorted(set(layer_heads))}")
 if arch not in ("llama", "mistral", "granite", "qwen2", "qwen3", "qwen35", "qwen3next", "gemma3", "gemma4", "phi3",
-                "qwen3moe", "qwen35moe", "gpt-oss", "spark2_5", "mellum", "laguna"):
+                "qwen3moe", "qwen35moe", "gpt-oss", "spark2_5", "mellum", "laguna", "minicpm5_moe"):
     print(f"WARNING: arch {arch!r} is unknown to the starter: rope_type '{cfg['rope_type']}' is a guess (neox pairs d/d+D/2, "
           "norm pairs 2d/2d+1; llama4-style models are norm). Check llama.cpp's src/models/<arch>.cpp (LLAMA_ROPE_TYPE_*) "
           "before trusting a golden FAIL or PASS")

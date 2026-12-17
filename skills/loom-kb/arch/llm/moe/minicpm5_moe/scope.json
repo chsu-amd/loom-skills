@@ -1,0 +1,13 @@
+{
+ "scope": "arch/llm/moe/minicpm5_moe",
+ "match": {
+  "arch": [
+   "minicpm5_moe"
+  ]
+ },
+ "owner": "kb",
+ "facets": [
+  "moe"
+ ],
+ "choices": []
+}
