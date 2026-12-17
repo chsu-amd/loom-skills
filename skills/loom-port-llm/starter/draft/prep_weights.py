@@ -20,7 +20,8 @@ one: one lane per 32-value block, llama.cpp's quantize_row_q8_0 / quantize_row_q
 #   Q4_0; the output block g reads input block g (g < split) or g + skip (the tail), so one pass copies both segments.
 SRC = {"bf16": 64, "f16": 64, "q8_0": 34, "q8_0c": 34, "bf16c": 64, "bf16e": 2, "f16e": 2, "f32e": 4}   # bytes per 32 values of a source the converter reads (bf16e, f16e, f32e: per element; q8_0c: Q8_0 blocks copied as they are)
 DST = {"q8_0": 34, "q4_0": 18, "q5_0": 22, "q6_k": 210, "f32_copy": 4, "f32_add1": 4, "f32_negexp": 4,   # ... of a prepared format (f32_*: per element)
-       "f32_32": 128, "bf16_copy": 2, "bf16": 64}   # f32_32: a 32-value block as F32 (bf16r rows -> f32); bf16_copy: per element (f32e -> bf16)
+       "f32_32": 128, "bf16_copy": 2, "bf16": 64,   # f32_32: a 32-value block as F32 (bf16r rows -> f32); bf16_copy: per element (f32e -> bf16)
+       "f16": 64}   # f16: a 32-value block as F16 (bf16 -> f16: the copy the prefill GEMMs read, choice prefill.gemm.bf16_f16)
 SRC_SUPER = {"q6_k": 210, "bf16r": 512, "f16r": 512, "q8_0r": 272}   # bytes per 256 values of a source with a row subset (see subset_entry); bf16r / f16r / q8_0r: a BF16 / F16 / Q8_0 head (32-value units)
 
 # Elementwise bf16 -> f32 conversions of a safetensors checkpoint's small tensors (one lane per element; safetensors.py's name map
@@ -175,6 +176,13 @@ def _encode(dst):
     %oo = index.scale %g, %ob : index, offset -> offset
     %o_view = buffer.view %output[%oo] : buffer -> view<32xf32>
     vector.store %v, %o_view[0] : vector<32xf32>, view<32xf32>
+"""
+    if dst == "f16":   # the block's 32 values as F16 (vector.fptrunc: what the BF16 GEMM kernels apply to every weight they stage)
+        return """    %hv = vector.fptrunc %v : vector<32xf32> to vector<32xf16>
+    %ob = index.constant 64 : offset
+    %oo = index.scale %g, %ob : index, offset -> offset
+    %o_view = buffer.view %output[%oo] : buffer -> view<32xf16>
+    vector.store %hv, %o_view[0] : vector<32xf16>, view<32xf16>
 """
     if dst == "q8_0":   # d = amax / 127 (F16), q = round(x / d)
         return """    %zero_f = scalar.constant 0.0 : f32
@@ -736,6 +744,14 @@ def ref_g_prep_bf16r(raw, dst, row0, rows, width):
     if dst == "f32_32":
         return x.astype(np.float32).view(np.uint8)
     return {"q4_0": ref_quant_q4_0, "q8_0": ref_quant_q8_0}[dst](x)
+
+
+def ref_g_prep_bf16_f16(raw):
+    """g_prep_bf16_f16: BF16 values (uint16 bit patterns) -> F16 bit patterns, round to nearest even (vector.fptrunc of the F32
+    value; magnitudes above the F16 range become infinities)."""
+    import numpy as np
+    with np.errstate(over="ignore"):
+        return _bf16_to_f32(raw).astype(np.float16).view(np.uint16)
 
 
 def ref_g_prep_bf16e_f32_copy(raw):

@@ -278,6 +278,9 @@ if DRAFT and cfg.get("recurrent_layers") and env.get("GDN_FOLD", "").strip().low
         sys.exit(f"decode.spec.gdn_fold holds {FOLD_SPANS} drafting rows; --rows {a.rows} needs it off")
 subprocess.run([sys.executable, os.path.join(HERE, "gen_llm.py"), os.path.abspath(a.config)], check=True, env=env, stdout=subprocess.DEVNULL)
 os.replace(os.path.join(gen, "model.loom"), os.path.join(pkg, "program", "llm.loom"))
+# prefill.gemm.bf16_f16: an F16 copy placed next to its matrix's BF16 bytes is resident as well.
+_placed = dict(re.findall(r'command\.parameter %weights, "([^"]+)" : view<(\d+)xi8>', open(os.path.join(pkg, "program", "llm.loom"), encoding="utf-8").read()))
+weights_bytes += sum(int(n_) for k_, n_ in _placed.items() if k_.endswith("#f16") and k_[:-4] in _placed)
 # Load-time weight policies of drafting (draft/prep_weights.py): a BF16/F16 drafter as Q8_0, the proposals' Q4_0 head.
 POLICIES = []
 for f, k in (("draft_weights.loom", "policy"), ("head_weights.loom", "head_policy")):
