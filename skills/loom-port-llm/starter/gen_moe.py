@@ -14,9 +14,9 @@ g_moe_combine      y[t, H]   = sg[t] * y[t, :] + sum_k wts[t, k] ys[t*KU + k, :]
 """
 import os
 import re
-FMT = {"q4_0": 18, "q4_k": 144, "q5_k": 176, "q6_k": 210, "q8_0": 34, "q5_0": 22, "mxfp4": 17}
+FMT = {"q4_0": 18, "q4_k": 144, "q5_k": 176, "q6_k": 210, "q8_0": 34, "q5_0": 22, "mxfp4": 17, "bf16": 64}
 ROUTE_TR = int(__import__("os").environ.get("ROUTE_TR", "0"))   # router tokens per workgroup (0: largest of 1/2/4/8 whose LDS fits 48 KiB)
-SB = {"q4_0": 32, "q4_k": 256, "q5_k": 256, "q6_k": 256, "q8_0": 32, "q5_0": 32, "mxfp4": 32}
+SB = {"q4_0": 32, "q4_k": 256, "q5_k": 256, "q6_k": 256, "q8_0": 32, "q5_0": 32, "mxfp4": 32, "bf16": 32}
 GATE_NAME = {1: "softmax(logits)", 2: "sigmoid(logit)", 3: "logit"}   # llama.cpp's expert_gating_func values
 # gating 3 (SOFTMAX_WEIGHT): `bias` is the router's own bias (ffn_gate_inp.bias, added to the logits before the top-k)
 # and the k weights are a softmax over the k picked logits.
@@ -900,7 +900,7 @@ kernel.def export("{name}") @{name}(%n: index, %tokens: index) {{
     %qm{wi} = scalar.mulf %mn{wi}, %xs : f32
     %qs{wi} = scalar.mulf %qd{wi}, %sc{wi} : f32
     %d{wi} = scalar.subf %qs{wi}, %qm{wi} : f32""")
-        elif fold:
+        elif fold or fw == "bf16":   # BF16 has a direct values load, no quantized dot helper
             L.append(f"""    %wv{wi} = scf.if %ok -> (vector<32xf32>) {{
       %v = func.call @g_{fw}_values(%{w}, {o}, {within}) : (buffer, offset, index) -> (vector<32xf32>)
       scf.yield %v : vector<32xf32>

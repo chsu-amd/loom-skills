@@ -647,29 +647,35 @@
  
  
  def pen_space(ind):
-@@ -6066,6 +6300,9 @@
+@@ -6081,6 +6315,9 @@
  
  from gen_gemm import HELPER as GEMM_HELPER   # noqa: E402  formats without a 128/256-row kernel of their own
  GEMM_M256 = os.environ.get("GEMM_M256", "1") not in ("", "0", "false", "no")
 +# GEMM_M128_N=768,...: output widths that keep the 128-row tiles at any token count (a narrow GEMM such as the shared
 +# expert's gate/up, 768 x 2, gives a 2k-token epoch only 12 x 9 256-row workgroups for 40 CUs)
 +M128_N = set(x for x in os.environ.get("GEMM_M128_N", "").split(",") if x)
- 
- 
- def linear(fmt, x, s, w, wsize, y, k, n, kval, mode="store", gemm_only=False, width=None):
-@@ -6091,10 +6328,11 @@
+ # GEMM_BF16_F16 (choice prefill.gemm.bf16_f16): the prefill GEMMs of a BF16 matrix read an F16 copy made at load (weight policy
+ # key "<key>#f16", g_prep_bf16_f16) through the F16 kernels, so the tile loop loads the F16 values instead of converting
+ # bf16 -> f32 -> f16 at every tile visit. The copy holds what that conversion yields (the same vector.fptrunc), so the GEMM
+@@ -6176,16 +6413,17 @@
      x16 = {"%h": "%h16", "%o": "%o16", "%f": "%f16"}.get(x, x + "16")   # f16 copy of the activation (GEMM input)
      args = args.replace(f", {x}, {s},", f", {x16}, {s},")
      iq = ACT_Q8 and fmt in IQ_FMTS and kval // 32 <= 1024   # wider K (mv_wide: DFlash feature projections) stays f32
 -    if iq:   # int8 copy (g_quant_q8, launched beside the g_row_scale_f16 that makes x16): see quant_wiring()
 +    if iq and not MV_QIN:   # int8 copy (g_quant_q8, launched beside the g_row_scale_f16 that makes x16): see quant_wiring()
          mv_args = mv_args.replace(f", %zero_i32, {x},", f", %zero_i32, {x16}q,")
-     m128 = f"kernel.launch @g_gemm_{fmt}_{mode}_m128[%t, {n}]({args}) : [index, index]({types})"
--    if GEMM_M256 and fmt not in GEMM_HELPER:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
+     gfmt, gargs = gemm_fmt(fmt), args
+     if gfmt != fmt:   # the F16 copies (<w>_f16c: f16_copy_params() declares them beside <w>)
+         assert "f16" not in GEMM_HELPER, "GEMM_BF16_F16 needs the 128/256-row F16 kernels: set GEMM_F16_NATIVE=1"
+         for v in (w if mode == "swiglu" else (w,)):
+             assert f", {v}," in gargs, f"GEMM_BF16_F16: weight {v} is not a GEMM argument"
+             gargs = gargs.replace(f", {v},", f", {v}_f16c,")
+     m128 = f"kernel.launch @g_gemm_{gfmt}_{mode}_m128[%t, {n}]({gargs}) : [index, index]({types})"
+-    if GEMM_M256 and gfmt not in GEMM_HELPER:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
 +    nv0 = width if width is not None else int(n) if str(n).isdigit() else NVAL.get(n)
-+    if GEMM_M256 and fmt not in GEMM_HELPER and str(nv0) not in M128_N:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
++    if GEMM_M256 and gfmt not in GEMM_HELPER and str(nv0) not in M128_N:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
          m128 = f"""scf.if %huge {{
-           kernel.launch @g_gemm_{fmt}_{mode}_m256[%t, {n}]({args}) : [index, index]({types})
+           kernel.launch @g_gemm_{gfmt}_{mode}_m256[%t, {n}]({gargs}) : [index, index]({types})
          }} else {{
 @@ -6445,7 +6683,7 @@
      scf.yield %v : vector<32xf32>
@@ -1291,13 +1297,13 @@
  """
  import os
  import re
--FMT = {"q4_0": 18, "q4_k": 144, "q5_k": 176, "q6_k": 210, "q8_0": 34, "q5_0": 22, "mxfp4": 17}
+-FMT = {"q4_0": 18, "q4_k": 144, "q5_k": 176, "q6_k": 210, "q8_0": 34, "q5_0": 22, "mxfp4": 17, "bf16": 64}
 +# expert weight formats (bytes per block); iq4_xs: @g_iq4_xs_values (quant_values.loom) for the f32 matvecs, @g_iq4_xs_icodes
 +# (gen_llm.IQ4_ICODES, decode.iq4.act_q8) for the int8 ones, gen_gemm's iq4_xs dequant for the grouped GEMMs
-+FMT = {"q4_0": 18, "q4_k": 144, "q5_k": 176, "q6_k": 210, "q8_0": 34, "q5_0": 22, "mxfp4": 17, "iq4_xs": 136}
++FMT = {"q4_0": 18, "q4_k": 144, "q5_k": 176, "q6_k": 210, "q8_0": 34, "q5_0": 22, "mxfp4": 17, "bf16": 64, "iq4_xs": 136}
  ROUTE_TR = int(__import__("os").environ.get("ROUTE_TR", "0"))   # router tokens per workgroup (0: largest of 1/2/4/8 whose LDS fits 48 KiB)
--SB = {"q4_0": 32, "q4_k": 256, "q5_k": 256, "q6_k": 256, "q8_0": 32, "q5_0": 32, "mxfp4": 32}
-+SB = {"q4_0": 32, "q4_k": 256, "q5_k": 256, "q6_k": 256, "q8_0": 32, "q5_0": 32, "mxfp4": 32, "iq4_xs": 256}
+-SB = {"q4_0": 32, "q4_k": 256, "q5_k": 256, "q6_k": 256, "q8_0": 32, "q5_0": 32, "mxfp4": 32, "bf16": 32}
++SB = {"q4_0": 32, "q4_k": 256, "q5_k": 256, "q6_k": 256, "q8_0": 32, "q5_0": 32, "mxfp4": 32, "bf16": 32, "iq4_xs": 256}
  GATE_NAME = {1: "softmax(logits)", 2: "sigmoid(logit)", 3: "logit"}   # llama.cpp's expert_gating_func values
  # gating 3 (SOFTMAX_WEIGHT): `bias` is the router's own bias (ffn_gate_inp.bias, added to the logits before the top-k)
  # and the k weights are a softmax over the k picked logits.
@@ -1986,7 +1992,7 @@
 +    }}
 +    %wv{wi} = vector.addf %wvr{wi}, %wvs{wi} : vector<32xf32>
 +    %d{wi} = vector.dotf<reassoc|contract> %wv{wi}, %xg, %zero_f : vector<32xf32>, vector<32xf32>, f32""")
-         elif fold:
+         elif fold or fw == "bf16":   # BF16 has a direct values load, no quantized dot helper
              L.append(f"""    %wv{wi} = scf.if %ok -> (vector<32xf32>) {{
        %v = func.call @g_{fw}_values(%{w}, {o}, {within}) : (buffer, offset, index) -> (vector<32xf32>)
 @@ -962,12 +1535,35 @@
@@ -2458,9 +2464,10 @@
  # The FFN's pre-norm stored as post_attention_norm (gpt-oss: attn_post_norm normalizes ffn_inp; no ffn_norm and no
  # Gemma-style post_ffw_norm): it is the FFN norm, not a post-attention norm.
  if ("blk.0.ffn_norm.weight" not in tensors and "blk.0.post_attention_norm.weight" in tensors
-@@ -310,7 +335,10 @@
+@@ -310,8 +335,11 @@
  MOE_DEFAULTS = {"qwen3moe": {"gating": 1, "norm_weights": True}, "qwen35moe": {"gating": 1, "norm_weights": True},
                  "qwen4exp": {"gating": 1, "norm_weights": True},
+                 "minicpm5_moe": {"gating": 2, "norm_weights": True},
                  "qwen3next": {"gating": 1, "norm_weights": True}, "qwen2moe": {"gating": 1, "norm_weights": False},
 -                "gemma4": {"gating": 1, "norm_weights": True}, "mellum": {"gating": 1, "norm_weights": True},
 +                "gemma4": {"gating": 1, "norm_weights": True},

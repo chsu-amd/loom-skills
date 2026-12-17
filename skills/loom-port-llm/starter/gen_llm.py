@@ -8624,7 +8624,9 @@ if __name__ == "__main__":
         COMMON += F32_VALUES
     if any(f == "f16" for f, *_ in USED_MV | USED_MV_R) or "f16" in USED_GEMM:
         COMMON += F16_VALUES
-    if (any(f == "bf16" for f, *_ in USED_MV | USED_MV_R) or "bf16" in USED_GEMM) and "@g_bf16_values(" not in COMMON:
+    # The only BF16 weights may be routed experts, including an up projection in a mixed gate+up pair.
+    expert_bf16 = any("bf16" in fmt.split("+") for fmt, *_ in USED_MOE)
+    if (expert_bf16 or any(f == "bf16" for f, *_ in USED_MV | USED_MV_R) or "bf16" in USED_GEMM) and "@g_bf16_values(" not in COMMON:
         COMMON += BF16_VALUES
     COMMON += "".join(gen_hc_mvb.kernel(K, TG) for K, TG in sorted(USED_MVB))   # decode.hc.bf16_mv
     if {f for f, *_ in USED_MV | USED_MV_R} & LOWBIT or set(USED_GEMM) & LOWBIT or any(t["type"] in LOWBIT for t in TENS.values()):
