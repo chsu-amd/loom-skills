@@ -12,6 +12,7 @@ Two planes (encoder.two_planes: a video's frame pair, one run per pair): the hea
 [second plane's pixel byte offset, second plane's channels]; a one-plane request names its plane twice."""
 import encoder as EN
 import gen_vision as G
+import os
 
 
 def hexs(s):
@@ -390,6 +391,12 @@ def stage_call(c, args):
     return f"func.call @vision_stage({', '.join(args)}) : ({', '.join(['i64'] * len(args))}) -> (i32)"
 
 
+# choice vision.window: projections one host preparation window holds. The service caps a window at the source's batch-unit
+# limit, and a request cannot start its prompt before its projections ran; with every projection worth the whole limit a
+# cohort stays one projection while the window gathers the projections of the queued requests.
+WINDOW = int(os.environ.get("VISION_WINDOW", "1") or 1)
+
+
 def prepare_program(c, default_hw, out_dim, max_rows, default_extra=()):
     """Cold preparation: binds the 'vision' parameter scope to the encoder stage."""
     extra = "".join(f"  %x_{k} = scalar.constant {v} : i64\n" for k, v in zip(stage_keys(c), default_extra))
@@ -418,7 +425,7 @@ func.def public @text_image_prepare_v1(%directory: buffer, %options: buffer) -> 
   %policy = global.load @vision_policy : buffer
   %c0 = scalar.constant 0 : i32
   func.call @parameter(%stage, %c0, %c0, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
-  %units = scalar.constant 1 : i64
+  %units = scalar.constant {WINDOW} : i64
   %upload = scalar.constant {4096 * 4096 * 4 + 65536} : i64
   %output = scalar.constant {max_rows * out_dim * 4} : i64
   %state_bytes = index.constant 1 : offset
@@ -579,7 +586,7 @@ func.def public @text_image_prepare_request_v1(%state: buffer, %request: buffer)
   %mb = scalar.assume %meta64 [range(%meta64, 0, 4294967295)] : i64
   %mo = index.cast %mb : i64 to offset
 {TAG}
-  %units = scalar.constant 1 : i64
+  %units = scalar.constant {WINDOW} : i64
   func.return %request, %units, %tag : buffer, i64, i64
 }}
 

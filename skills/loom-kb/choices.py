@@ -1384,6 +1384,18 @@ CHOICE("vision.projection_budget", "int", 0, "VISION_PROJECTION_BUDGET", kernels
        doc="Bytes the image control program reserves beside the largest stage (vision_control.loom @..._memory) instead of the "
            "encoder scratch estimate (0: the estimate). A larger reservation lets the projector finish beside a text prefill that "
            "fills the context. Qwen4-35B-A3B R9700 at 262144 context: 2 GiB (the estimate is 0.53 GiB at 1024 image tokens).")
+CHOICE("vision.window", "int", 1, "VISION_WINDOW", kernels=["vision"], rows=[], from_pr="vision-window",
+       doc="Image projections one host preparation window holds (vision_control.loom / vision_prepare.loom: the batch-unit limit, "
+           "and the units of every projection). loom-serve caps the text service's projection window at the image source's "
+           "batch-unit limit and a request cannot start its prompt before its projections ran; at 1 the images of queued "
+           "requests are projected one request after another, between text epochs. At N every projection is worth the whole "
+           "limit, so a cohort is still one projection (the encoder is unchanged) while the window gathers up to N projections "
+           "of the queued requests and runs them beside text epochs. build.py reserves 9 GiB more workspace with it (see there: "
+           "a smaller --memory_bytes gives answers without their tail, then 503). Strix Halo, Qwen3.5-2B fine-tune, 12 rows, "
+           "32 requests (16 image, 16 video of 8 frame pairs) per round, 4 in flight: 1 / 4 / 8 / 16 / 32 = 2.47 / 2.64 / 2.71 / "
+           "2.89 / 2.88 requests/s; 12 in flight at 16: 3.0; answers the same as one at a time (128 of 128 at 1, 4 and 12 in "
+           "flight). 64 requests per round, 1 -> 16: 4 in flight 2.61 -> 2.87, 12 in flight 2.61 -> 3.00. One at a time "
+           "unchanged: 2.42 at 1 and 2.43 at 16, and with either value some server sessions run at 2.35.")
 CHOICE("qsa.cache.compact", "bool", False, "QSA_COMPACT_CACHE", kernels=["qsa_index_k", "qsa_index_pool", "qsa_score_chunk", "qsa_topk",
        "qsa_select_tiles", "program"], rows=ROWS_ALL, from_pr="qsa-compact-split",
        doc="QSA indexer cache in compact planes (gen_qsa.py): per QSA layer, each KP-block of positions is one group of KP-1 raw "
