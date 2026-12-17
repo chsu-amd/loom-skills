@@ -45,24 +45,27 @@ def norm_bf16(W, eps):
 EPIS = ("bias", "bias_gelu_tanh", "bias_acc")
 
 
-def bgemm(K, N, epi, BM=256, out="f32", NP=None, KW=None, nw=1, qscale=None):
+def bgemm(K, N, epi, BM=256, out="f32", NP=None, KW=None, nw=1, qscale=None, qcols=None):
     """The kernel (+ its gfx12 twin unless LOOM_RDNA4=0); see _bgemm."""
-    name, src = _bgemm(K, N, epi, BM, out, NP, KW, nw, qscale, False)
+    name, src = _bgemm(K, N, epi, BM, out, NP, KW, nw, qscale, qcols, False)
     if _R4.enabled():
-        src = src.rstrip("\n") + "\n\n" + _bgemm(K, N, epi, BM, out, NP, KW, nw, qscale, True)[1]
+        src = src.rstrip("\n") + "\n\n" + _bgemm(K, N, epi, BM, out, NP, KW, nw, qscale, qcols, True)[1]
     return name, src
 
 
-def _bgemm(K, N, epi, BM, out, NP, KW, nw, qscale, r4):
+def _bgemm(K, N, epi, BM, out, NP, KW, nw, qscale, qcols, r4):
     """Y[rows, NW] (+)= epi(A[rows, K] . W[N, KW]^T + bias) with NW = nw * NP, A BF16 (row stride K, columns past KW are 0
     when KW < K), each W BF16 [N, KW] (its rows as stored), bias f32 [N]. epi: bias | bias_gelu_tanh | bias_acc (Y f32 +=).
     NP > N: output columns N..NP are exactly 0 (a zero-padded FFN width; weight rows clamped). qscale: the first weight's
-    columns (the q projection) times qscale after the bias, as gen_vision.attention scales q. out: f32 | bf16 | f16.
+    columns (the q projection) times qscale after the bias, as gen_vision.attention scales q; qcols: the first qcols output
+    columns instead (one weight holding q | k | v, Qwen3-VL's attn_qkv: qcols = E). out: f32 | bf16 | f16.
     Launch (rows, x, w_0..w_nw-1, b_0..b_nw-1, y) over (rows, NW); rows a multiple of BM."""
     assert epi in EPIS and BM in (64, 128, 256) and out in TY
     NP = NP or N; KW = KW or K; NW = nw * NP
     assert K % 64 == 0 and NP % 128 == 0 and KW % 16 == 0 and KW >= 32 and KW <= K and N <= NP and (epi != "bias_acc" or out == "f32")
     assert nw == 1 or NP == N
+    QC = qcols or N
+    assert not qcols or (qscale and qcols % 128 == 0 and qcols <= NW)
     oty, ob = TY[out]
     RF = BM // 64                    # 16-row A fragments per wave (waves 4 x 2: BM/4 rows x 64 columns)
     WR = BM // 4
@@ -71,7 +74,7 @@ def _bgemm(K, N, epi, BM, out, NP, KW, nw, qscale, r4):
     RPP = 256 // TPR                 # A rows per pass
     PASSES = BM // RPP
     name = (f"v_bgemm_{epi}_m{BM}_{KW}x{N}" + (f"_k{K}" if K != KW else "") + (f"_n{NP}" if NP != N else "")
-            + (f"_w{nw}" if nw > 1 else "") + ("_qs" if qscale else "") + (f"_{out}" if out != "f32" else ""))
+            + (f"_w{nw}" if nw > 1 else "") + ("_qs" if qscale else "") + (str(QC) if QC != N else "") + (f"_{out}" if out != "f32" else ""))
     ws = [f"%w{i}" for i in range(nw)]; bs = [f"%b{i}" for i in range(nw)]
     kn = name + "_rdna4" if r4 else name
     FT = "vector<8xbf16>" if r4 else "vector<16xbf16>"   # WMMA operand fragment
@@ -243,7 +246,8 @@ def _bgemm(K, N, epi, BM, out, NP, KW, nw, qscale, r4):
     if qscale:
         L.append(f'''  %qs_c = scalar.constant {float(qscale)!r} : f32
   %one_f = scalar.constant 1.0 : f32
-  %is_q = index.cmp ult, %out_origin, %cn : index
+  %cqc = index.constant {QC} : index
+  %is_q = index.cmp ult, %out_origin, %cqc : index
   %qs = scf.select %is_q, %qs_c, %one_f : f32
   %qs8 = vector.splat %qs : vector<8xf32>''')
     act = {"bias_gelu_tanh": "gelu_tanh"}.get(epi)
@@ -607,3 +611,21 @@ def _fa(D, NH, S, QW, KB, OQ, OK, OV, r4):
             L.append("    }")
     L.append("  }\n  kernel.return\n}\n")
     return name, "\n".join(L)
+
+
+def rope_f16(mode, D, NH, S, O, order):
+    """gen_vision.rope on f16 rows: the rotation in f32, the pair loaded and stored as f16 (the fused q | k | v rows the
+    flash attention reads). Launch (tokens, gw, x) over tokens."""
+    old, src = G.rope(mode, D, NH, S, O, order)
+    name = old.replace("v_rope_", "v_rope_f16_")
+    src = src.replace(old, name)
+    v32, v16 = f"view<[%tokens]x{S}xf32>", f"view<[%tokens]x{S}xf16>"
+    for r, col in (("a", "clo"), ("b", "chi")):
+        ld = f"    %{r} = view.load %xv[%t, %{col}] : {v32} -> f32"
+        assert src.count(ld) == 1
+        src = src.replace(ld, f"    %{r}_h = view.load %xv[%t, %{col}] : {v16} -> f16\n    %{r} = scalar.extf %{r}_h : f16 to f32")
+        st = f"    view.store %r{r}, %xv[%t, %{col}] : f32, {v32}"
+        assert src.count(st) == 1
+        src = src.replace(st, f"    %r{r}_h = scalar.fptrunc %r{r} : f32 to f16\n    view.store %r{r}_h, %xv[%t, %{col}] : f16, {v16}")
+    assert src.count(v32) == 1
+    return name, src.replace(v32, v16)

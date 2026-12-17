@@ -1,0 +1,54 @@
+{
+ "scope": "model/qwen3.5-2b-ft-loom",
+ "match": {
+  "slug": [
+   "qwen3.5-2b-ft-loom"
+  ]
+ },
+ "owner": "kb",
+ "choices": [
+  {
+   "when": {
+    "devices": [
+     "strix-halo"
+    ]
+   },
+   "set": {
+    "exec.prefill_capacity": 4096
+   },
+   "evidence": "Qwen3.5-2B fine-tune, BF16 safetensors read in place, Strix Halo (gfx1151), 16 chat requests (8 text of 170-878 prompt tokens, 8 video of 1887-2719), context 8192, concurrency 1, warm + 3 scored rounds, median end to end, answers compared with the untuned build. Prefill chunk 4096 with the s2 order below: the video requests run as one chunk."
+  },
+  {
+   "when": {},
+   "set": {
+    "prefill.gemm.m256_order": "6144:s2,2048:s2,4096:s2",
+    "prefill.gemm.m256_f16o": true,
+    "prefill.gemm.xpad": 64
+   },
+   "evidence": "Same 16 requests. 256-row GEMMs of every output width in groups of 2 output tiles, f16-output swiglu, whole 256-row epochs, with the 4096 chunk above: text 332.2 -> 287.4 ms, video 1298.1 -> 973.7 ms, 16 of 16 answers unchanged; with the BF16 tower below as well 335.4 -> 204.7 ms and 1276.1 -> 663.0 ms."
+  },
+  {
+   "when": {},
+   "set": {
+    "prefill.gemm.bf16_f16": "1",
+    "prefill.gemm.f16_native": true
+   },
+   "evidence": "Same 16 requests. The prefill GEMMs read an F16 copy made at load through the native F16 kernels (decode keeps the BF16 bytes): text 204.7 -> 197.6 ms, video 663.0 -> 641.0 ms, 16 of 16 answers unchanged; the store GEMM 3140.4 -> 2777.1 ms and the swiglu GEMM 1811.3 -> 1751.5 ms of device time over 32 requests. 2,212,806,656 matrix values: 883,313 are not F16 values (all |x| <= 7.6e-06, largest change 2.98e-08), the ones the BF16 GEMM kernels already truncate per tile visit. +2.8 GB of device memory."
+  },
+  {
+   "when": {},
+   "set": {
+    "vision.bf16": true,
+    "vision.bf16.bm": "256,256,128,128"
+   },
+   "evidence": "Same 16 requests. BF16-native image tower with 256-row GEMM tiles: text 332.2 -> 236.2 ms, video 1298.1 -> 912.9 ms on the untuned text model, 16 of 16 answers unchanged; the default tiles 256,128,128,64 give 242.7 / 974.3 ms; other attention tile sizes (vision.bf16.fa) are within noise."
+  },
+  {
+   "when": {},
+   "set": {
+    "vision.window": 16
+   },
+   "evidence": "32 chat requests per round (16 image, 16 video of 8 frame pairs), context 32768, 12 rows, warm + 2 scored rounds. Projection window 16 (two videos' frame pairs) instead of 1: 4 requests in flight 2.47 -> 2.89 requests/s (image end to end 873 -> 686 ms, video 2138 -> 1950 ms), 12 in flight 3.0 requests/s, one at a time 2.43 (unchanged; with window 1 or 16 some server sessions run at 2.35); windows 4 / 8 / 32 give 2.64 / 2.71 / 2.88. 64 requests per round, window 1 -> 16: 4 in flight 2.61 -> 2.87, 12 in flight 2.61 -> 3.00. 128 of 128 answers at 1, 4 and 12 in flight are the one-at-a-time answers at --memory_bytes 24e9. Memory in use 12.1 -> 16.2 GB at 4 in flight and 19.3 GB at 12; at 14e9 or 18e9 answers lose their tail and the server then refuses every request, so build.py reserves 9 GiB more with the window."
+  }
+ ]
+}

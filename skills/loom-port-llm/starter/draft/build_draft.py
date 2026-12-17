@@ -574,12 +574,12 @@ def patch_control(text, cfg, draft):
     mrope = bool((cfg.get("vision") or {}).get("mrope"))
     source_step = 1 if mrope else 2   # text-only ports advance the opaque source position by 2 per input
     # sampling records move behind the larger control header
-    n = text.count("index.constant 640 : offset")
-    assert n == 3, n
+    n = text.count("index.constant 640 : offset")   # encode_epoch, logits_epoch, resize_state, bind_request
+    assert n == 4, n
     text = text.replace("index.constant 640 : offset", f"index.constant {SAMPLING} : offset")
     decl = "func.decl @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, %pool: i64, %rows: i64, %pins: i64) -> (buffer, buffer, buffer, buffer, buffer)"
     text = _sub(text, decl, decl.replace("%pins: i64)", "%pins: i64, %drafting: i64)"))
-    text = _sub(text, "  %allocations, %views, %origins, %draft, %geometry = func.call @llm_storage(%maximum, %span_capacity, %context, %pool, %rows, %pins) : (i64, i64, i64, i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)\n  func.return %state,",
+    text = _sub(text, "  %allocations, %views, %origins, %draft, %geometry = func.call @llm_storage(%maximum, %span_capacity, %context, %pool, %rows, %pins) : (i64, i64, i64, i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)\n",
                 f"""  %kind_at = index.constant {DRAFT_KIND} : offset
   %kind_view = buffer.view %state[%kind_at] : buffer -> view<1xi32>
   %kind_word = view.load %kind_view[0] : view<1xi32> -> i32
@@ -587,7 +587,7 @@ def patch_control(text, cfg, draft):
   %drafting_on = scalar.cmpi ne, %kind_word, %kind_zero : i32
   %drafting64 = scalar.extui %drafting_on : i1 to i64
   %allocations, %views, %origins, %draft, %geometry = func.call @llm_storage(%maximum, %span_capacity, %context, %pool, %rows, %pins, %drafting64) : (i64, i64, i64, i64, i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
-  func.return %state,""")
+""")
     text = _sub(text, "func.def public @encode_epoch(", "func.def @plain_encode_epoch(")
     text = _sub(text, "func.def public @publish_epoch(", "func.def @plain_publish_epoch(")
     text = _sub(text, "func.def public @epoch(", "func.def @plain_epoch(")
