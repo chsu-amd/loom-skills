@@ -127,6 +127,11 @@ def config_st(vision):
 def fmt_of(c, name):
     return GGML_FMT[c["tensors"][name]["type"]]
 
+def two_planes(c):
+    """The encoder reads two pixel planes (pix, pix2) and applies one temporal tap of the conv3d patch embedding to each:
+    a video's frame pair. Qwen3-VL from a checkpoint (layout hf3d, both taps in one tensor); a still image is its plane twice."""
+    return c.get("family") == "qwen3vl_merger" and c.get("patch_layout") == "hf3d"
+
 class Plan:
     """Ordered launches over named buffers. Buffers: dict name -> (rows_expr, width, dtype). Weights by tensor name."""
     def __init__(s, c):
@@ -198,6 +203,9 @@ def build(c):
     hf3d = c.get("patch_layout") == "hf3d"   # the checkpoint's conv3d weight [E, 3, 2, P, P]: both temporal taps in one tensor
     dual = hf3d or "v.patch_embd.weight.1" in c["tensors"]; bias = "v.patch_embd.bias" in c["tensors"]
     pfmt = fmt_of(c, "v.patch_embd.weight"); KP = 3 * P * P
+    planes2 = two_planes(c)
+    if planes2:   # the second plane (pix2): a video's second frame of the pair, a still image's own pixels again
+        p.launch(pk, [S("n_pix")], [S("n_pix"), B("pix2"), B("pixf2")])
     if fam == MINICPM and os.environ.get("VISION_PATCH_GEMM", "0") == "1" and pfmt == "f32" and E % 64 == 0:
         # K = 3 P^2 (588) is no multiple of 64: im2col and a padded f16 copy of the f32 weight at KP = 640, then the WMMA GEMM
         KPP = -(-KP // 64) * 64
@@ -214,9 +222,16 @@ def build(c):
         gm = p.k(G.gemm(pfmt, KP, E)); p.launch(gm, [S("Tp"), S(str(E))], [S("Tp"), S(str(KP)), S(str(E)), B("x16"), B("sc"), W("v.patch_embd.weight"), B("h")])
         if bias:
             ba = p.k(G.bias_act(E, "none")); p.launch(ba, [S("T")], [S("T"), B("h"), W("v.patch_embd.bias"), B("h")])
+    elif planes2 and E % 64 == 0 and pfmt in ("f16", "bf16", "f32") and os.environ.get("VISION_PATCH_GEMM", "0") == "1":
+        # both planes' im2col in the conv3d weight's (c, tap, ky, kx) order: the weight [E, 3, 2, P, P] is the GEMM's [N, K] as stored
+        ik = p.k(G.patch_im2col(P, order, planes2=True))
+        p.launch(ik, [S("Tp")], [S("Tp"), S("T"), S("gw"), S("img_w"), B("pixf"), B("pixf2"), B("x16"), B("sc")])
+        gm = p.k(G.gemm(pfmt, 2 * KP, E)); p.launch(gm, [S("Tp"), S(str(E))], [S("Tp"), S(str(2 * KP)), S(str(E)), B("x16"), B("sc"), W("v.patch_embd.weight"), B("h")])
+        if bias:
+            ba = p.k(G.bias_act(E, "none")); p.launch(ba, [S("T")], [S("T"), B("h"), W("v.patch_embd.bias"), B("h")])
     else:
-        pe = p.k(G.patch_embed(P, E, pfmt, order, dual, bias, layout="hf3d" if hf3d else "gguf"))
-        p.launch(pe, [S("T")], [S("T"), S("gw"), S("img_w"), B("pixf"), W("v.patch_embd.weight")] + ([W("v.patch_embd.weight.1")] if dual and not hf3d else []) + ([W("v.patch_embd.bias")] if bias else []) + [B("h")])
+        pe = p.k(G.patch_embed(P, E, pfmt, order, dual, bias, layout="hf3d" if hf3d else "gguf", planes2=planes2))
+        p.launch(pe, [S("T")], [S("T"), S("gw"), S("img_w"), B("pixf")] + ([B("pixf2")] if planes2 else []) + [W("v.patch_embd.weight")] + ([W("v.patch_embd.weight.1")] if dual and not hf3d else []) + ([W("v.patch_embd.bias")] if bias else []) + [B("h")])
     if fam == GRANITE:
         _granite(p, c, lin, norm, add)
         return p

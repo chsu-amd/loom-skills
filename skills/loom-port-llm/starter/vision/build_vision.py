@@ -168,7 +168,10 @@ func.def public @chat_end(%state: i64) -> (buffer, i64) {{
 '''
     # 5. image limits: 4 images of up to 4096 x 4096
     text = _sub(text, "  %compressed_bytes = scalar.constant 1048576 : i64", "  %compressed_bytes = scalar.constant 67108864 : i64")
-    text += GCV.chat_lib(vcfg["img_begin"], vcfg["img_end"], geo, extra_meta, vcfg.get("img_tag"))
+    video = EN.two_planes(vc)
+    if video:   # a video's frames count against the same bound (transformers' Qwen3-VL video processor: at most 768 frames)
+        text = _sub(text, "  %maximum_count = scalar.constant 4 : i64", "  %maximum_count = scalar.constant 768 : i64")
+    text += GCV.chat_lib(vcfg["img_begin"], vcfg["img_end"], geo, extra_meta, vcfg.get("img_tag"), video=video)
     if vcfg.get("mrope"):
         text = mrope_control(text, vc["align"] if fam == EN.MINICPM else vc["patch"] * F["merge"],
                              canvas_align=vc["align"] if fam == EN.MINICPM else 0)
@@ -207,6 +210,8 @@ def write_component(pkg, card, vcfg, vc, max_rows=None):
         # scratch at the largest size (bytes), for the memory forecast
         T = max_rows * F["merge"] ** 2; Tp = -(-T // 256) * 256; Mp = -(-max_rows // 64) * 64
         scratch = sum(EN.rows_of(r, Tp, Mp) * w * b for r, w, b in EN.buffer_exprs(vc).values()) + 4096 * (f * max_rows ** 0.5 + 64) * 3 * 2
+        if EN.two_planes(vc):   # the second plane's u8 and f32 pixels
+            scratch += T * vc["patch"] ** 2 * 3 * 5
     open(os.path.join(prog, "vision_stages.loom"), "w").write(GC.stages_library(vc))
     budget = int(os.environ.get("VISION_PROJECTION_BUDGET") or 0)   # choice vision.projection_budget: a fixed reservation instead of the estimate
     open(os.path.join(prog, "vision_control.loom"), "w").write(GC.control_program(vc, vc["out_row"], max_rows, int(scratch), budget))

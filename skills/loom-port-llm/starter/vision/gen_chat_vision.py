@@ -757,12 +757,137 @@ def _with_tag(src):
     return src
 
 
-def chat_lib(img_beg, img_end, geometry_src, extra_meta=(), img_tag=None):
+VIDEO_LIB = f'''
+// ---- video input ----
+// A video part (kind 2; its frames are consecutive frame records [width i32, height i32, time f64]) is one image
+// run per frame pair, an odd last frame alone: the patch embedding's two temporal taps (encoder.two_planes).
+// Each run follows "<T.T seconds>", T the mean of its frames' times, and the runs stand between BEGIN and END:
+// BEGIN <T.T seconds> BEGIN rows END ... END (the chat template's markers around transformers' Qwen3VLProcessor's).
+func.decl import("json") @format_f64(%value: f64, %fractional_digits: i32) -> (buffer)
+global.rodata.def @vision_time_open = bytes("{hexs("<")}")
+global.rodata.def @vision_time_close = bytes("{hexs(" seconds>")}")
+'''
+
+
+def _with_video(src):
+    """vision_content with video parts (VIDEO_LIB). An image part is unchanged: one run of its frames."""
+    a = '''    %grow = scf.select %is_text, %with_nl, %marker_bytes : offset
+    %nb = index.add %b, %grow : offset
+    %inc = scf.select %is_text, %c0, %c1 : index
+'''
+    b = '''    %video_kind = scalar.constant 2 : i32
+    %is_video = scalar.cmpi eq, %kind, %video_kind : i32
+    %count32 = view.load %records[%i, 4] : view<[%count]x6xi32> -> i32
+    %count_bound = scalar.assume %count32 [range(%count32, 0, 4096)] : i32
+    %frames_n = index.cast %count_bound : i32 to index
+    %c2 = index.constant 2 : index
+    %pairs0 = index.add %frames_n, %c1 : index
+    %pairs = index.div %pairs0, %c2 : index
+    %runs = scf.select %is_video, %pairs, %c1 : index
+    // the time: a finite f64 with one fractional digit is at most 321 bytes, plus "<" and " seconds>"
+    %time_bytes = index.constant 331 : offset
+    %video_bytes = index.add %marker_bytes, %time_bytes : offset
+    %run_bytes = scf.select %is_video, %video_bytes, %marker_bytes : offset
+    %runs_bytes = index.scale %runs, %run_bytes : index, offset -> offset
+    %around_bytes = scf.select %is_video, %marker_bytes, %origin : offset
+    %media_bytes = index.add %runs_bytes, %around_bytes : offset
+    %grow = scf.select %is_text, %with_nl, %media_bytes : offset
+    %nb = index.add %b, %grow : offset
+    %inc = scf.select %is_text, %c0, %runs : index
+'''
+    assert src.count(a) == 1, a
+    src = src.replace(a, b)
+    # the media branch: the image's body inside a loop over the part's runs
+    head = "      %frame32 = view.load %records[%i, 3] : view<[%count]x6xi32> -> i32\n"
+    tail = "      scf.yield %c_c, %ni2, %true2 : offset, index, i1\n"
+    assert src.count(head) == 1 and src.count(tail) == 1
+    lo, hi = src.index(head), src.index(tail) + len(tail)
+    body = src[lo:hi]
+    for a, b in (('''      %frame = index.cast %frame_bound : i32 to index
+''', '''      %count_bound = scalar.assume %frame_count32 [range(%frame_count32, 1, 4096)] : i32
+      %first = index.cast %frame_bound : i32 to index
+      %frames_n = index.cast %count_bound : i32 to index
+      %frames_end = index.add %first, %frames_n : index
+      %video_kind = scalar.constant 2 : i32
+      %is_video = scalar.cmpi eq, %kind, %video_kind : i32
+      %c2 = index.constant 2 : index
+      %step = scf.select %is_video, %c2, %frames_n : index
+      %time_open = global.load @vision_time_open : buffer
+      %time_close = global.load @vision_time_close : buffer
+      %open_length = buffer.length %time_open
+      %close_length = buffer.length %time_close
+      %opened = scf.if %is_video -> (offset) {
+        buffer.copy %begin[%origin], %scratch[%cursor], %begin_length
+        %after_begin = index.add %cursor, %begin_length : offset
+        scf.yield %after_begin : offset
+      } else {
+        scf.yield %cursor : offset
+      }
+      %runs_end, %ni2 = scf.for %frame = [%first to %frames_end step %step](%at = %opened : offset, %image_at = %image : index) -> (offset, index) {
+      %left = index.sub %frames_end, %frame : index
+      %planes = index.min %left, %step : index
+      %planes64 = index.cast %planes : index to i64
+      %planes32 = scalar.trunci %planes64 : i64 to i32
+      %run_frame64 = index.cast %frame : index to i64
+      %run_frame32 = scalar.trunci %run_frame64 : i64 to i32
+      %timed = scf.if %is_video -> (offset) {
+        %stride = index.constant 16 : offset
+        %time_offset = index.constant 8 : offset
+        %planes_tail = index.sub %planes, %c1 : index
+        %last_frame = index.add %frame, %planes_tail : index
+        %first_record = index.scale %frame, %stride : index, offset -> offset
+        %last_record = index.scale %last_frame, %stride : index, offset -> offset
+        %first_at = index.add %first_record, %time_offset : offset
+        %last_at = index.add %last_record, %time_offset : offset
+        %first_view = buffer.view %frames[%first_at] : buffer -> view<1xf64>
+        %last_view = buffer.view %frames[%last_at] : buffer -> view<1xf64>
+        %first_time = view.load %first_view[0] : view<1xf64> -> f64
+        %last_time = view.load %last_view[0] : view<1xf64> -> f64
+        %half = scalar.constant 0.5 : f64
+        %first_half = scalar.mulf %first_time, %half : f64
+        %last_half = scalar.mulf %last_time, %half : f64
+        %mean_time = scalar.addf %first_half, %last_half : f64
+        %digits = scalar.constant 1 : i32
+        %stamp = func.call @format_f64(%mean_time, %digits) : (f64, i32) -> (buffer)
+        %stamp_length = buffer.length %stamp
+        buffer.copy %time_open[%origin], %scratch[%at], %open_length
+        %stamp_at = index.add %at, %open_length : offset
+        buffer.copy %stamp[%origin], %scratch[%stamp_at], %stamp_length
+        %close_at = index.add %stamp_at, %stamp_length : offset
+        buffer.copy %time_close[%origin], %scratch[%close_at], %close_length
+        %after_time = index.add %close_at, %close_length : offset
+        scf.yield %after_time : offset
+      } else {
+        scf.yield %at : offset
+      }
+'''),
+                 ("      buffer.copy %begin[%origin], %scratch[%cursor], %begin_length\n      %c_a = index.add %cursor, %begin_length : offset\n",
+                  "      buffer.copy %begin[%origin], %scratch[%timed], %begin_length\n      %c_a = index.add %timed, %begin_length : offset\n"),
+                 ("      %c_c = index.add %c_b, %end_length : offset\n", "      %run_end = index.add %c_b, %end_length : offset\n"),
+                 ("      %bi = index.assume %image [range(%image, 0, 4095), lt(%image, %images)] : index\n",
+                  "      %bi = index.assume %image_at [range(%image_at, 0, 4095), lt(%image_at, %images)] : index\n"),
+                 ("      view.store %frame32, %rec[%bi, 0] : i32, view<[%images]x7xi32>\n      view.store %frame_count32, %rec[%bi, 1] : i32, view<[%images]x7xi32>\n",
+                  "      view.store %run_frame32, %rec[%bi, 0] : i32, view<[%images]x7xi32>\n      view.store %planes32, %rec[%bi, 1] : i32, view<[%images]x7xi32>\n"),
+                 ("      %ni2 = index.add %image, %c1 : index\n      %true2 = scalar.constant true : i1\n" + tail,
+                  "      %next_image = index.add %image_at, %c1 : index\n      scf.yield %run_end, %next_image : offset, index\n      }\n"
+                  "      %c_c = scf.if %is_video -> (offset) {\n        buffer.copy %end[%origin], %scratch[%runs_end], %end_length\n"
+                  "        %after_end = index.add %runs_end, %end_length : offset\n        scf.yield %after_end : offset\n      } else {\n"
+                  "        scf.yield %runs_end : offset\n      }\n      %true2 = scalar.constant true : i1\n" + tail)):
+        assert body.count(a) == 1, a
+        body = body.replace(a, b)
+    return src[:lo] + body + src[hi:] + VIDEO_LIB
+
+
+def chat_lib(img_beg, img_end, geometry_src, extra_meta=(), img_tag=None, video=False):
     """extra_meta: names of the metadata words @vision_geometry returns after (width, height, rows) (granite4_vision:
     ANYRES_META); the request metadata is then [width, height, *extra] instead of [width, height].
     img_tag (minicpmv4_7): (before, after) the image's index in the prompt; prepare_input encodes the tag before each
-    image's rows (the index counts images over the whole conversation, which only the marker list sees)."""
+    image's rows (the index counts images over the whole conversation, which only the marker list sees).
+    video (encoder.two_planes): video parts, see VIDEO_LIB."""
     src = _chat_lib(img_beg, img_end, geometry_src)
+    if video:
+        assert img_beg and not extra_meta and not img_tag
+        src = _with_video(src)
     if img_tag:
         src = _with_tag(src) + image_tag(img_tag)
     if not img_beg:   # no begin marker (granite4_vision): no zero-length copy

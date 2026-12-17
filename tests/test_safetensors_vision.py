@@ -146,7 +146,8 @@ class ProgramsAndConfig(unittest.TestCase):
 
     def test_plan_reads_the_hf3d_patch_embedding_once(self):
         p = self.EN.build(self.c)
-        self.assertEqual([n for n in p.kernels if n.startswith("v_patch")], ["v_patch_16_1152_bf16_block2_dual_hf3d_bias"])
+        # _2p: the second tap reads the second plane (encoder.two_planes; a still image is its plane twice)
+        self.assertEqual([n for n in p.kernels if n.startswith("v_patch")], ["v_patch_16_1152_bf16_block2_dual_hf3d_2p_bias"])
         pe = [o for o in p.ops if o[0].startswith("v_patch")]
         self.assertEqual(len(pe), 1)
         self.assertEqual([a for a in pe[0][2] if a[0] == "W"], [("W", "v.patch_embd.weight"), ("W", "v.patch_embd.bias")])
