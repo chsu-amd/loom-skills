@@ -16,6 +16,11 @@ func.decl import("runner") @execute_6(%stage: i32, %b0: hal.buffer, %b1: hal.buf
 
 func.decl import("runner") @feedback(%slot: i32, %source: hal.buffer, %offset: i64, %length: i64) -> (i64)
 
+// logits:begin
+// loom-serve token log probabilities (LOGITS.md). A declaration: the one definition (default false) is in prepare.loom.
+config.decl @llm.logprobs : i1
+// logits:end
+
 global.rodata.def @name = bytes("@@HEX_NAME@@")
 
 global.rodata.def @empty = bytes("")
@@ -279,6 +284,10 @@ global.rodata.def @seed_key = bytes("73656564")
 // logits:begin
 // "logits": true asks for this request's logits rows (loom-skills#736): bit 30 of the record's top_k (kernel g_logits_export).
 global.rodata.def @logits_key = bytes("6c6f67697473")
+
+// "logprobs": true (the OpenAI chat key) sets the same bit when the package is loaded with llm.logprobs: loom-serve reports
+// token log probabilities from the row (role logits_epoch below).
+global.rodata.def @logprobs_key = bytes("6c6f6770726f6273")
 // logits:end
 
 func.def public @request_defaults(%options: buffer) -> (buffer) {
@@ -366,6 +375,8 @@ func.def @apply_sampling(%record: buffer, %request: buffer, %fields: buffer, %co
   %logits_flag = scalar.constant 1073741824 : i32
   %logits_mask = scalar.constant 1073741823 : i32
   %true_value = scalar.constant 4 : i64
+  %logprobs_key = global.load @logprobs_key : buffer
+  %logprobs_cfg = config.get @llm.logprobs : i1
   // logits:end
   scf.for %i = [%c0 to %extent step %c1] {
     %key_begin = view.load %records[%i, 0] : view<[%extent]x5xi64> -> i64
@@ -448,7 +459,10 @@ func.def @apply_sampling(%record: buffer, %request: buffer, %fields: buffer, %co
     scf.if %is_true {
       %flag_key = func.call @json_key(%request, %key_begin, %key_length) : (buffer, i64, i64) -> (buffer)
       %is_logits = func.call @equal(%flag_key, %logits_key) : (buffer, buffer) -> (i1)
-      scf.if %is_logits {
+      %is_logprobs_key = func.call @equal(%flag_key, %logprobs_key) : (buffer, buffer) -> (i1)
+      %is_logprobs = scalar.andi %is_logprobs_key, %logprobs_cfg : i1
+      %wants_row = scalar.ori %is_logits, %is_logprobs : i1
+      scf.if %wants_row {
         %current_top_k = view.load %view[2] : view<8xi32> -> i32
         %flagged_top_k = scalar.ori %current_top_k, %logits_flag : i32
         view.store %flagged_top_k, %view[2] : i32, view<8xi32>
@@ -2842,6 +2856,16 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
   %c1_span = index.constant 1 : index
   %bounded_first = scalar.assume %first_count [range(%first_count, 0, 8192)] : i32
   %span_extent = index.cast %bounded_first : i32 to index
+  // logits:begin
+  // Token log probabilities (prepare.loom: control state [4, 8) = logits slots, 0 unless the card asks for them): [0, 4) counts
+  // the leading spans @epoch reads back, up to the last span whose row the export kernel writes (selected, bit 30 of the
+  // row's top_k, span below the slots).
+  %report = buffer.view %control_state[%origin] : buffer -> view<2xi32>
+  %report_slots = view.load %report[1] : view<2xi32> -> i32
+  %report_flag = scalar.constant 1073741824 : i32
+  %report_one = scalar.constant 1 : i32
+  view.store %c0, %report[0] : i32, view<2xi32>
+  // logits:end
   scf.for %s = [%c0_span to %span_extent step %c1_span] {
     %span_at = index.scale %s, %span_stride : index, offset -> offset
     %row_at = index.constant 12 : offset
@@ -2866,6 +2890,21 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
       view.store %top_p, %packet[5] : i32, view<9xi32>
       view.store %top_k, %packet[7] : i32, view<9xi32>
       view.store %seed, %packet[8] : i32, view<9xi32>
+      // logits:begin
+      %report_span = index.cast %s : index to i32
+      %report_flags = view.load %packet[6] : view<9xi32> -> i32
+      %report_bits = scalar.andi %report_flags, %report_one : i32
+      %report_selected = scalar.cmpi ne, %report_bits, %c0 : i32
+      %report_wanted_bits = scalar.andi %top_k, %report_flag : i32
+      %report_wanted = scalar.cmpi ne, %report_wanted_bits, %c0 : i32
+      %report_has_slot = scalar.cmpi ult, %report_span, %report_slots : i32
+      %report_row = scalar.andi %report_selected, %report_wanted : i1
+      %report_export = scalar.andi %report_row, %report_has_slot : i1
+      scf.if %report_export {
+        %report_count = scalar.addi %report_span, %report_one : i32
+        view.store %report_count, %report[0] : i32, view<2xi32>
+      }
+      // logits:end
       %penalty_words = buffer.view %control_state[%record_at] : buffer -> view<8xf32>
       %presence = view.load %penalty_words[4] : view<8xf32> -> f32
       %frequency = view.load %penalty_words[5] : view<8xf32> -> f32
@@ -2983,6 +3022,65 @@ func.def public @publish_epoch(%control_state: buffer, %plan: buffer, %media_pla
   func.return
 }
 
+// logits:begin
+// loom-serve calls this role after publish_epoch when the card config has llm.logprobs (LOGITS.md): one {byte offset,
+// element count} record per span whose logits row @epoch read back into the ordinary feedback buffer, which is returned.
+// A span keeps its zeroed record (no row) unless the export kernel wrote it: selected, bit 30 of the row's top_k, span
+// below the slots.
+func.def public @logits_epoch(%control_state: buffer, %plan: buffer, %count: i32, %ordinary: buffer, %records: buffer) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %logits_flag = scalar.constant 1073741824 : i32
+  %region = scalar.constant @@LOGIT_REGION@@ : i64
+  %row_bytes = scalar.constant @@LOGIT_ROW_BYTES@@ : i64
+  %vocabulary = scalar.constant @@LOGIT_VOCAB@@ : i64
+  %state_length = buffer.length %control_state
+  %sampling_header = index.constant 640 : offset
+  %sampling_stride = index.constant 32 : offset
+  %report = buffer.view %control_state[%origin] : buffer -> view<2xi32>
+  %slots = view.load %report[1] : view<2xi32> -> i32
+  %bounded_count = scalar.assume %count [range(%count, 1, 2147483647)] : i32
+  %length = index.cast %bounded_count : i32 to index
+  %plan_extent = func.call @plan_capacity(%plan) : (buffer) -> (index)
+  %requests = buffer.view %plan[%origin] : buffer -> view<[%plan_extent]x9xi32>
+  %published = buffer.view %records[%origin] : buffer -> view<[%length]x2xi64>
+  scf.for %i = [%c0 to %length step %c1] {
+    %request = index.assume %i [lt(%i, %plan_extent)] : index
+    %flags = view.load %requests[%request, 6] : view<[%plan_extent]x9xi32> -> i32
+    %bits = scalar.andi %flags, %c1_i32 : i32
+    %selected = scalar.cmpi ne, %bits, %c0_i32 : i32
+    %span32 = index.cast %i : index to i32
+    %has_slot = scalar.cmpi ult, %span32, %slots : i32
+    %row32 = view.load %requests[%request, 3] : view<[%plan_extent]x9xi32> -> i32
+    %row_bound = scalar.assume %row32 [range(%row32, 0, 1048575)] : i32
+    %row_index = index.cast %row_bound : i32 to index
+    %record_rel = index.scale %row_index, %sampling_stride : index, offset -> offset
+    %record_at = index.add %sampling_header, %record_rel : offset
+    %record_end = index.add %record_at, %sampling_stride : offset
+    %has_record = index.cmp ule, %record_end, %state_length : offset
+    %candidate = scalar.andi %selected, %has_slot : i1
+    %readable = scalar.andi %candidate, %has_record : i1
+    scf.if %readable {
+      %record = buffer.view %control_state[%record_at] : buffer -> view<8xi32>
+      %top_k = view.load %record[2] : view<8xi32> -> i32
+      %wanted_bits = scalar.andi %top_k, %logits_flag : i32
+      %wanted = scalar.cmpi ne, %wanted_bits, %c0_i32 : i32
+      scf.if %wanted {
+        %span = index.cast %i : index to i64
+        %rows_before = scalar.muli %span, %row_bytes : i64
+        %offset = scalar.addi %region, %rows_before : i64
+        view.store %offset, %published[%i, 0] : i64, view<[%length]x2xi64>
+        view.store %vocabulary, %published[%i, 1] : i64, view<[%length]x2xi64>
+      }
+    }
+  }
+  func.return %ordinary : buffer
+}
+// logits:end
+
 func.def public @step(%state: buffer, %initialize: i32, %source_position: i32, %input_count: i32, %residual: hal.buffer, %control: hal.buffer, %recurrent: hal.buffer, %attention: hal.buffer, %tokens: hal.buffer, %progress: hal.buffer) -> (i64, i32) {
   %c0 = scalar.constant 0 : i32
   %c2 = scalar.constant 2 : i32
@@ -3008,6 +3106,22 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
   %count64 = scalar.extui %span_count : i32 to i64
   %length = scalar.muli %count64, %c4_i64 : i64
   %feedback = func.call @feedback(%c0, %outputs, %c0_i64, %length) : (i32, hal.buffer, i64, i64) -> (i64)
+  // logits:begin
+  // Token log probabilities: the logits rows encode_epoch counted come back with the tokens (the count is 0 unless the card
+  // asks for them), as one read from the start of the allocation: the span tokens, then the rows.
+  %report_origin = index.constant 0 : offset
+  %report = buffer.view %control_state[%report_origin] : buffer -> view<2xi32>
+  %report_count = view.load %report[0] : view<2xi32> -> i32
+  %reports = scalar.cmpi ne, %report_count, %c0 : i32
+  scf.if %reports {
+    %report_region = scalar.constant @@LOGIT_REGION@@ : i64
+    %report_row_bytes = scalar.constant @@LOGIT_ROW_BYTES@@ : i64
+    %report_count64 = scalar.extui %report_count : i32 to i64
+    %report_rows = scalar.muli %report_count64, %report_row_bytes : i64
+    %report_length = scalar.addi %report_region, %report_rows : i64
+    %report_feedback = func.call @feedback(%c0, %outputs, %c0_i64, %report_length) : (i32, hal.buffer, i64, i64) -> (i64)
+  }
+  // logits:end
   func.return %completion : i64
 }
 
@@ -3040,5 +3154,22 @@ func.def public @resize_state(%old_state: buffer, %rows: i64) -> (buffer, buffer
   %pool = view.load %layout[3] : view<5xi64> -> i64
   %pins = view.load %layout[4] : view<5xi64> -> i64
   %allocations, %views, %origins, %draft, %geometry = func.call @llm_storage(%maximum, %span_capacity, %context, %pool, %rows, %pins) : (i64, i64, i64, i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
+  // logits:begin
+  // Token log probabilities: storage.loom sized the logits region for the new rows, but the slots (control state [4, 8)) and each
+  // stage's llm.logit_slots are the load's, and loom-serve refuses a resize that changes allocation 5. Keep the load's size.
+  %report_resize = buffer.view %state[%origin] : buffer -> view<2xi32>
+  %report_resize_slots = view.load %report_resize[1] : view<2xi32> -> i32
+  %report_resize_none = scalar.constant 0 : i32
+  %report_resizes = scalar.cmpi ne, %report_resize_slots, %report_resize_none : i32
+  scf.if %report_resizes {
+    %report_resize_region = scalar.constant @@LOGIT_REGION@@ : i64
+    %report_resize_row = scalar.constant @@LOGIT_ROW_BYTES@@ : i64
+    %report_resize_slots64 = scalar.extui %report_resize_slots : i32 to i64
+    %report_resize_rows = scalar.muli %report_resize_slots64, %report_resize_row : i64
+    %report_resize_total = scalar.addi %report_resize_region, %report_resize_rows : i64
+    %report_resize_records = buffer.view %allocations[%origin] : buffer -> view<11x3xi64>
+    view.store %report_resize_total, %report_resize_records[5, 0] : i64, view<11x3xi64>
+  }
+  // logits:end
   func.return %state, %allocations, %views, %origins, %draft, %geometry : buffer, buffer, buffer, buffer, buffer, buffer
 }

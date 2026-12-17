@@ -112,6 +112,7 @@ class LogitsFoldTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"^config\.def @llm\.logits\b", self.link("--config=llm.card=true"), re.M)), 1)
         self.assertIn("config.def @llm.logits = true : i1", self.link("--config=llm.card=true", "--config=llm.logits=true"))
         self.assertIn("config.def @llm.logits = false : i1", self.link("--config=llm.card=true", "--config=llm.logits=false"))
+        self.assertIn("config.def @llm.logprobs = true : i1", self.link("--config=llm.card=true", "--config=llm.logits=true", "--config=llm.logprobs=true"))
 
     def test_fleet_link_check_tool(self):
         sys.path.insert(0, str(ROOT / "fleet"))
@@ -139,9 +140,16 @@ class LogitsFoldTests(unittest.TestCase):
         self.assertIn("scalar.ori %current_top_k, %logits_flag", control)
         prepare = (self.program / "prepare.loom").read_text()
         self.assertIn("llm.logit_slots".encode().hex(), prepare)
-        self.assertNotIn("llm.logits", (self.program / "service.loom").read_text())
+        service = (self.program / "service.loom").read_text()
+        self.assertNotIn("llm.logits", service)
+        # loom-serve token log probabilities (LOGITS.md): "logprobs": true -> the same bit, gated on the card key (one definition)
+        self.assertIn('global.rodata.def @logprobs_key = bytes("6c6f6770726f6273")', control)
+        self.assertIn("config.decl @llm.logprobs : i1", control)
+        self.assertEqual((storage + control + prepare + service).count("config.def @llm.logprobs = false : i1"), 1)
+        self.assertIn("func.def public @text_logits_epoch_v1(", service)
         card = json.loads((self.program.parent / "model.json").read_text())
         self.assertIs(card["variants"]["gguf"]["services"]["chat"]["config"]["llm.logits"], False)   # key present = supports logits
+        self.assertNotIn("llm.logprobs", card["variants"]["gguf"]["services"]["chat"]["config"])   # build.py --logprobs only
 
 
 if __name__ == "__main__":
