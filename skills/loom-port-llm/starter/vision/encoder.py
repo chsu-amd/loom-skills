@@ -246,9 +246,27 @@ def build(c):
     if "v.pre_ln.weight" in c["tensors"]:
         norm("h", "h", "T", E, "ln", "v.pre_ln.weight", "v.pre_ln.bias")
     scale = 1.0 if fam == "gemma4v" else D ** -0.5
+    bq = bf16_qwen(c)
+    def layer_bf16q(b):   # choice vision.bf16: 9 launches per layer over the padded rows, BF16 operands, no row scale
+        tw, tn = bf16_tiles()[:2]; qw, kb = bf16_attn()[:2]
+        def nb(ln):
+            p.launch(p.k(BV.norm_bf16(E, c["eps"])), [S("Tp")], [S("Tp"), B("h"), W(b + ln + ".weight"), W(b + ln + ".bias"), B("xb")])
+        def gm(kern, ncols, x, w, y):
+            p.launch(p.k(kern), [S("Tp"), S(str(ncols))], [S("Tp"), B(x), W(b + w + ".weight"), W(b + w + ".bias"), B(y)])
+        nb("ln1")
+        gm(BV.bgemm(E, 3 * E, "bias", tw, "f16", qscale=scale, qcols=E), 3 * E, "xb", "attn_qkv", "qkvh")
+        for off in (0, E):
+            rk = p.k(BV.rope_f16("qwen_vision", D, NH, 3 * E, off, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B("qkvh")])
+        p.launch(p.k(BV.fa(D, NH, 3 * E, QW=qw, KB=kb)), [S("T"), S("T"), S("T")], [S("T"), S("T"), S("T"), B("qkvh"), B("ob")])
+        gm(BV.bgemm(E, E, "bias_acc", tn), E, "ob", "attn_out", "h")
+        nb("ln2")
+        gm(BV.bgemm(E, FF, "bias_gelu_tanh", tw, "bf16"), FF, "xb", "ffn_up", "fb")
+        gm(BV.bgemm(FF, E, "bias_acc", tn), E, "fb", "ffn_down", "h")
     for i in range(c["layers"]):
         b = f"v.blk.{i}."
-        if fam == "gemma4v":
+        if bq:
+            layer_bf16q(b)
+        elif fam == "gemma4v":
             norm("h", "x", "T", E, "rmsw", b + "ln1.weight")
             for nm, buf in (("attn_q", "q"), ("attn_k", "k"), ("attn_v", "v")):
                 lin("x", E, E, b + nm + ".weight", buf, "T", clamp_pref=b + nm)
@@ -339,6 +357,17 @@ def bf16(c):
     window attention projections and the projector stay on the fused path."""
     return fused(c) and c["act"] == "gelu_tanh" and os.environ.get("VISION_BF16", "0") == "1" and bf16_weights(c)
 
+def bf16_qwen(c):
+    """VISION_BF16=1 on a Qwen3-VL tower stored BF16 (choice vision.bf16): the ViT layers on the same BF16 kernels as
+    MiniCPM's (gen_vbf16) - LayerNorm into BF16 rows, the fused attn_qkv GEMM into f16 rows with q scaled, the rotary on
+    the f16 rows, the flash attention over the whole image into BF16 rows, the FFN's GELU output in BF16 - no row-scale,
+    bias or add pass. The patch embedding, the deepstack mergers and the projector stay on the row-scaled path."""
+    t = c["tensors"]; b = "v.blk.0."
+    need = [b + n for n in ("attn_qkv.weight", "attn_qkv.bias", "attn_out.bias", "ffn_up.bias", "ffn_down.bias", "ln1.bias", "ln2.bias")]
+    return (c["family"] == "qwen3vl_merger" and os.environ.get("VISION_BF16", "0") == "1" and c["act"] == "gelu_tanh"
+            and all(n in t for n in need) and b + "ffn_gate.weight" not in t and c["E"] % 128 == 0 and c["ffn"] % 128 == 0
+            and bf16_weights(c))
+
 def bf16_weights(c):
     """The BF16 path reads its GEMM weights as BF16: every SigLIP layer matrix and the merger's downsample MLP must be stored
     BF16. An F16 or quantized mmproj keeps the fused path (the choice does not apply) instead of misreading its weights."""
@@ -391,6 +420,8 @@ def buffer_exprs(c):
             b.update(xb=("Tp", E, 2), qkvh=("Tp", 3 * E, 2), ob=("Tp", E, 2), fb=("Tp", ffn_padded(c), 2))
             # the merger's downsample MLP on [T1q, 4E] / [T1q, ds_ffn padded] BF16 rows (Tp >= 2 * T1q)
             b.update(xm=("Tp", 2 * E, 2), fm=("Tp", -(-ds_padded(c) // 2), 2))
+    if bf16_qwen(c):   # BF16 GEMM operands, the f16 q|k|v rows, the attention's BF16 output (vision.bf16)
+        b.update(xb=("Tp", E, 2), qkvh=("Tp", 3 * E, 2), ob=("Tp", E, 2), fb=("Tp", FF, 2))
     if c["family"] == GRANITE:   # the kept feature layers and the QFormer keys (T rows), the QFormer query side (M rows)
         for l in sorted({l for l in c["feature_layers"] if l != c["layers"] - 1}):
             b[f"l{l}"] = ("Tp", E, 4)
