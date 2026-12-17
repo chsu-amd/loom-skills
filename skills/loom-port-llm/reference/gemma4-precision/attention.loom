@@ -1,0 +1,400 @@
+// F32 queries and F16 paged KV. Both layer kinds use the full
+// 4096-byte slot stride. The pool's page and plane sizes stay unchanged.
+// Finds the span holding packed token `token`; returns its absolute position
+// and resident row. Spans partition the live token prefix.
+func.def @gemma4_token_span(%epoch: buffer, %token: index) -> (i1, index, index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %false = scalar.constant false : i1
+  %count = func.call @gemma4_span_count(%epoch) : (buffer) -> (index)
+  %metadata = buffer.assume.memory_space<constant> %epoch : buffer
+  %found, %position, %row = scf.for %span = [%c0 to %count step %c1](%f = %false : i1, %p = %c0 : index, %r = %c0 : index) -> (i1, index, index) {
+    %base = index.constant 16 : offset
+    %stride = index.constant 36 : offset
+    %delta = index.scale %span, %stride : index, offset -> offset
+    %control_origin = index.add %base, %delta : offset
+    %descriptor = buffer.view %metadata[%control_origin] : buffer -> view<6xi32>
+    %tokens_word = view.load %descriptor[0] : view<6xi32> -> i32
+    %position_word = view.load %descriptor[1] : view<6xi32> -> i32
+    %input_word = view.load %descriptor[4] : view<6xi32> -> i32
+    %resident_word = view.load %descriptor[3] : view<6xi32> -> i32
+    %begin = index.cast %input_word : i32 to index
+    %resident = index.cast %resident_word : i32 to index
+    %tokens = index.cast %tokens_word : i32 to index
+    %first = index.cast %position_word : i32 to index
+    %end = index.add %begin, %tokens : index
+    %after_begin = index.cmp uge, %token, %begin : index
+    %before_end = index.cmp ult, %token, %end : index
+    %inside = scalar.andi %after_begin, %before_end : i1
+    %relative = index.sub %token, %begin : index
+    %absolute = index.add %first, %relative : index
+    %next_f = scalar.ori %f, %inside : i1
+    %next_p = scf.select %inside, %absolute, %p : index
+    %next_r = scf.select %inside, %resident, %r : index
+    scf.yield %next_f, %next_p, %next_r : i1, index, index
+  }
+  func.return %found, %position, %row : i1, index, index
+}
+
+// Normalized and rotated value of element `e` of one head. `origin` is the
+// head's byte origin in `source`; scale is the head RMS factor. The partner
+// is normalized with the same factor, then the NEOX pair rotates by
+// theta_i = position * theta_scale^i (sequential F32 products), divided by
+// the frequency factor on global layers.
+func.def @gemma4_rope_value(%source: buffer, %origin: offset, %head_dim: index, %element: index, %scale: f32, %weight: buffer, %position: f32, %theta_scale: f32, %global: index, %factors: buffer) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %zero_offset = index.constant 0 : offset
+  %half = index.div %head_dim, %c2 : index
+  %values = buffer.view %source[%origin] : buffer -> view<[%head_dim]xf32>
+  %weights = buffer.view %weight[%zero_offset] : buffer -> view<[%head_dim]xf32>
+  %low = index.cmp ult, %element, %half : index
+  %pair_high = index.sub %element, %half : index
+  %pair = scf.select %low, %element, %pair_high : index
+  %partner_low = index.add %element, %half : index
+  %partner = scf.select %low, %partner_low, %pair_high : index
+  %own_b = index.assume %element [ge(%element, 0), lt(%element, %head_dim)] : index
+  %partner_b = index.assume %partner [ge(%partner, 0), lt(%partner, %head_dim)] : index
+  %x_own = view.load %values[%own_b] : view<[%head_dim]xf32> -> f32
+  %x_partner = view.load %values[%partner_b] : view<[%head_dim]xf32> -> f32
+  %w_own = view.load %weights[%own_b] : view<[%head_dim]xf32> -> f32
+  %w_partner = view.load %weights[%partner_b] : view<[%head_dim]xf32> -> f32
+  %s_own = scalar.mulf %x_own, %scale : f32
+  %n_own = scalar.mulf %s_own, %w_own : f32
+  %s_partner = scalar.mulf %x_partner, %scale : f32
+  %n_partner = scalar.mulf %s_partner, %w_partner : f32
+  %theta = scf.for %j = [%c0 to %pair step %c1](%t = %position : f32) -> (f32) {
+    %next = scalar.mulf %t, %theta_scale : f32
+    scf.yield %next : f32
+  }
+  %is_global = index.cmp ne, %global, %c0 : index
+  %angle = scf.if %is_global -> (f32) {
+    %factor_view = buffer.view %factors[%zero_offset] : buffer -> view<256xf32>
+    %pair_bounded = index.assume %pair [range(%pair, 0, 255)] : index
+    %factor = view.load %factor_view[%pair_bounded] : view<256xf32> -> f32
+    %divided = func.call @gemma4_div_cr(%theta, %factor) : (f32, f32) -> (f32)
+    scf.yield %divided : f32
+  } else {
+    scf.yield %theta : f32
+  }
+  %cosine, %sine = func.call @gemma4_cos_sin(%angle) : (f32) -> (f32, f32)
+  %result = scf.if %low -> (f32) {
+    // dst0 = x0*cos - x1*sin with x0 = own, x1 = partner.
+    // clang -ffp-contract=on: fma(x0, cos, -(x1 * sin)).
+    %b = scalar.mulf %n_partner, %sine : f32
+    %neg_b = scalar.negf %b : f32
+    %v = scalar.fmaf %n_own, %cosine, %neg_b : f32
+    scf.yield %v : f32
+  } else {
+    // dst1 = x0*sin + x1*cos with x0 = partner, x1 = own.
+    // clang -ffp-contract=on: fma(x0, sin, x1 * cos).
+    %b = scalar.mulf %n_own, %cosine : f32
+    %v = scalar.fmaf %n_partner, %sine, %b : f32
+    scf.yield %v : f32
+  }
+  func.return %result : f32
+}
+
+// Query normalization and rotation; one workgroup per (head, packed row).
+// Output rows are [row][16 * head_dim] F32.
+kernel.def export("gemma4_query_prepare") @gemma4_query_prepare(%capacity: index) {
+  %heads = index.constant 16 : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%heads, %capacity, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%head_dim_arg: index, %theta_scale: f32, %global: index, %epoch: buffer, %epsilon: f32, %projection: buffer, %norm: buffer, %factors: buffer, %output: buffer) {
+  %head_dim = index.assume %head_dim_arg [range(%head_dim_arg, 256, 512), multiple_of(%head_dim_arg, 256)] : index
+  %head = kernel.workgroup.id<x> : index
+  %row = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %slot = index.constant 0 : index
+  %live = func.call @gemma4_live_rows(%epoch, %slot) : (buffer, index) -> (index)
+  %active = index.cmp ult, %row, %live : index
+  scf.if %active {
+    %found, %position, %resident = func.call @gemma4_token_span(%epoch, %row) : (buffer, index) -> (i1, index, index)
+    %heads = index.constant 16 : index
+    %row_width = index.mul %heads, %head_dim : index
+    %row_base = index.mul %row, %row_width : index
+    %head_base = index.mul %head, %head_dim : index
+    %element_base = index.add %row_base, %head_base : index
+    %four = index.constant 4 : offset
+    %head_origin = index.scale %element_base, %four : index, offset -> offset
+    %scale = template.apply<@gemma4.row_scale>(%projection, %head_origin, %head_dim, %epsilon) : (buffer, offset, index, f32) -> (f32)
+    %position_i32 = index.cast %position : index to i32
+    %position_f = scalar.sitofp %position_i32 : i32 to f32
+    %threads = index.constant 256 : index
+    %out_count = index.constant 4194304 : index
+    %out = buffer.view %output[%origin] : buffer -> view<[%out_count]xf32>
+    scf.for %e = [%lane to %head_dim step %threads] {
+      %value = func.call @gemma4_rope_value(%projection, %head_origin, %head_dim, %e, %scale, %norm, %position_f, %theta_scale, %global, %factors) : (buffer, offset, index, index, f32, buffer, f32, f32, index, buffer) -> (f32)
+      %index0 = index.add %element_base, %e : index
+      %index = index.assume %index0 [range(%index0, 0, 4194303)] : index
+      view.store %value, %out[%index] : f32, view<[%out_count]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Byte origin of one plane token: rows-table K/V origin + plane offset +
+// physical token * 4096.
+func.def @gemma4_cache_origin(%rows: buffer, %resident: index, %plane: index, %position_arg: index) -> (offset) {
+  %context = config.get @llm.context : index
+  %pool = config.get @llm.pool : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %padded = index.add %context, %c15 : index
+  %blocks = index.div %padded, %c16 : index
+  %origin = func.call @g_kv_offset(%rows, %resident, %position_arg, %blocks, %plane, %pool) : (buffer, index, index, index, index, index) -> (offset)
+  func.return %origin : offset
+}
+
+// Key normalization/rotation and value normalization; stores F16 K/V into
+// the cache planes. One workgroup per (kv head, packed row). Global layers
+// take V from the raw K projection.
+kernel.def export("gemma4_kv_prepare") @gemma4_kv_prepare(%capacity: index, %kv_heads: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%kv_heads, %capacity, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%head_dim_arg: index, %kv_heads_arg: index, %theta_scale: f32, %global: index, %plane: index, %epoch: buffer, %rows: buffer, %epsilon: f32, %key_projection: buffer, %value_projection: buffer, %key_norm: buffer, %factors: buffer, %cache: buffer) {
+  %head_dim = index.assume %head_dim_arg [range(%head_dim_arg, 256, 512), multiple_of(%head_dim_arg, 256)] : index
+  %kv_heads = index.assume %kv_heads_arg [range(%kv_heads_arg, 1, 8)] : index
+  %head = kernel.workgroup.id<x> : index
+  %row = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %slot = index.constant 0 : index
+  %live = func.call @gemma4_live_rows(%epoch, %slot) : (buffer, index) -> (index)
+  %active = index.cmp ult, %row, %live : index
+  scf.if %active {
+    %found, %position, %resident = func.call @gemma4_token_span(%epoch, %row) : (buffer, index) -> (i1, index, index)
+    %row_width = index.mul %kv_heads, %head_dim : index
+    %row_base = index.mul %row, %row_width : index
+    %head_base = index.mul %head, %head_dim : index
+    %element_base = index.add %row_base, %head_base : index
+    %four = index.constant 4 : offset
+    %head_origin = index.scale %element_base, %four : index, offset -> offset
+    %key_scale = template.apply<@gemma4.row_scale>(%key_projection, %head_origin, %head_dim, %epsilon) : (buffer, offset, index, f32) -> (f32)
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %is_global = index.cmp ne, %global, %c0 : index
+    %value_source = scf.select %is_global, %key_projection, %value_projection : buffer
+    %value_scale = template.apply<@gemma4.row_scale>(%value_source, %head_origin, %head_dim, %epsilon) : (buffer, offset, index, f32) -> (f32)
+    %position_i32 = index.cast %position : index to i32
+    %position_f = scalar.sitofp %position_i32 : i32 to f32
+    %key_origin = func.call @gemma4_cache_origin(%rows, %resident, %plane, %position) : (buffer, index, index, index) -> (offset)
+    %value_plane = index.add %plane, %c1 : index
+    %value_origin = func.call @gemma4_cache_origin(%rows, %resident, %value_plane, %position) : (buffer, index, index, index) -> (offset)
+    %two = index.constant 2 : offset
+    %head_bytes = index.scale %head_base, %two : index, offset -> offset
+    %key_head_origin = index.add %key_origin, %head_bytes : offset
+    %value_head_origin = index.add %value_origin, %head_bytes : offset
+    %keys = buffer.view %cache[%key_head_origin] : buffer -> view<512xf16>
+    %values_out = buffer.view %cache[%value_head_origin] : buffer -> view<512xf16>
+    %sources = buffer.view %value_source[%head_origin] : buffer -> view<512xf32>
+    %threads = index.constant 256 : index
+    scf.for %e = [%lane to %head_dim step %threads] {
+      %bounded = index.assume %e [range(%e, 0, 511)] : index
+      %key = func.call @gemma4_rope_value(%key_projection, %head_origin, %head_dim, %e, %key_scale, %key_norm, %position_f, %theta_scale, %global, %factors) : (buffer, offset, index, index, f32, buffer, f32, f32, index, buffer) -> (f32)
+      %key_half = scalar.fptrunc %key : f32 to f16
+      view.store %key_half, %keys[%bounded] : f16, view<512xf16>
+      %raw = view.load %sources[%bounded] : view<512xf32> -> f32
+      %value = scalar.mulf %raw, %value_scale : f32
+      %value_half = scalar.fptrunc %value : f32 to f16
+      view.store %value_half, %values_out[%bounded] : f16, view<512xf16>
+    }
+  }
+  kernel.return
+}
+
+// Mixed-precision entry point for F32 Q and F16 K/V.
+kernel.def export("gemma4_attention_f32") @gemma4_attention_f32(%capacity: index) {
+  %heads = index.constant 16 : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%heads, %capacity, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%head_dim_arg: index, %kv_heads_arg: index, %sliding: index, %plane: index, %epoch: buffer, %rows: buffer, %query: buffer, %cache: buffer, %output: buffer) {
+  %head_dim = index.assume %head_dim_arg [range(%head_dim_arg, 256, 512), multiple_of(%head_dim_arg, 256)] : index
+  %kv_heads = index.assume %kv_heads_arg [range(%kv_heads_arg, 1, 8)] : index
+  %head = kernel.workgroup.id<x> : index
+  %row = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %slot = index.constant 0 : index
+  %live = func.call @gemma4_live_rows(%epoch, %slot) : (buffer, index) -> (index)
+  %active = index.cmp ult, %row, %live : index
+  scf.if %active {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c256 = index.constant 256 : index
+    %heads = index.constant 16 : index
+    %found, %position, %resident = func.call @gemma4_token_span(%epoch, %row) : (buffer, index) -> (i1, index, index)
+    %group = index.div %heads, %kv_heads : index
+    %kv_head = index.div %head, %group : index
+    %row_width = index.mul %heads, %head_dim : index
+    %row_base = index.mul %row, %row_width : index
+    %head_base = index.mul %head, %head_dim : index
+    %element_base = index.add %row_base, %head_base : index
+    %count = index.constant 4194304 : index
+    %queries = buffer.view %query[%origin] : buffer -> view<[%count]xf32>
+    %outputs = buffer.view %output[%origin] : buffer -> view<[%count]xf32>
+    // Each lane owns elements lane and lane + 256 (the latter only for 512).
+    %e1 = index.add %lane, %c256 : index
+    %has_second = index.cmp ult, %e1, %head_dim : index
+    %zero = scalar.constant 0.0 : f32
+    %window = index.constant 1023 : index
+    %is_sliding = index.cmp ne, %sliding, %c0 : index
+    %has_window = index.cmp ugt, %position, %window : index
+    %clip = scalar.andi %is_sliding, %has_window : i1
+    %window_begin = index.sub %position, %window : index
+    %first = scf.select %clip, %window_begin, %c0 : index
+    %last = index.add %position, %c1 : index
+    %two = index.constant 2 : offset
+    %kv_head_base = index.mul %kv_head, %head_dim : index
+    %kv_head_bytes = index.scale %kv_head_base, %two : index, offset -> offset
+    %value_plane = index.add %plane, %c1 : index
+    %c32 = index.constant 32 : index
+    %c64 = index.constant 64 : index
+    %cohort_lane = index.rem %lane, %c32 : index
+    %steps = index.div %head_dim, %c64 : index
+    %distance_16 = scalar.constant 16 : i32
+    %distance_8 = scalar.constant 8 : i32
+    %distance_4 = scalar.constant 4 : i32
+    %distance_2 = scalar.constant 2 : i32
+    %distance_1 = scalar.constant 1 : i32
+    %cohort_width = scalar.constant 32 : i32
+    %negative_infinity = scalar.constant -inf : f32
+    %one = scalar.constant 1.0 : f32
+    // Mirror b13146 split-KV reduction for the 16-thread CPU reference.
+    // Derive partitions from the absolute causal position so replaying a
+    // suffix does not change the arithmetic for any of the reused tokens.
+    %sixteen = index.constant 16 : index
+    %page_index = index.div %position, %c256 : index
+    %page_count = index.add %page_index, %c1 : index
+    %width0 = index.mul %page_count, %sixteen : index
+    %use_chunks = index.cmp uge, %position, %c256 : index
+    %width1 = scf.select %use_chunks, %width0, %c256 : index
+    %part_width = index.assume %width1 [range(%width1, 16, 65536)] : index
+    %part_end = scf.select %use_chunks, %sixteen, %c1 : index
+    %m_final, %s_final, %a0_final, %a1_final = scf.for %part = [%c0 to %part_end step %c1](%pm = %negative_infinity : f32, %ps = %zero : f32, %pv0 = %zero : f32, %pv1 = %zero : f32) -> (f32, f32, f32, f32) {
+      %start = index.mul %part, %part_width : index
+      %before = index.cmp ult, %start, %first : index
+      %lower = scf.select %before, %first, %start : index
+      %stop = index.add %start, %part_width : index
+      %after = index.cmp ugt, %stop, %last : index
+      %upper = scf.select %after, %last, %stop : index
+      %nonempty = index.cmp ult, %lower, %upper : index
+      %nm, %ns, %nv0, %nv1 = scf.if %nonempty -> (f32, f32, f32, f32) {
+        %cm, %cs, %cv0, %cv1 = scf.for %key = [%lower to %upper step %c1](%m = %negative_infinity : f32, %s = %zero : f32, %a0 = %zero : f32, %a1 = %zero : f32) -> (f32, f32, f32, f32) {
+          %key_origin0 = func.call @gemma4_cache_origin(%rows, %resident, %plane, %key) : (buffer, index, index, index) -> (offset)
+          %key_origin = index.add %key_origin0, %kv_head_bytes : offset
+          %value_origin0 = func.call @gemma4_cache_origin(%rows, %resident, %value_plane, %key) : (buffer, index, index, index) -> (offset)
+          %value_origin = index.add %value_origin0, %kv_head_bytes : offset
+          %keys = buffer.view %cache[%key_origin] : buffer -> view<512xf16>
+          %values = buffer.view %cache[%value_origin] : buffer -> view<512xf16>
+          %lane_b = index.assume %lane [range(%lane, 0, 255)] : index
+          %e1_b = index.assume %e1 [range(%e1, 256, 511)] : index
+          %v1 = scf.if %has_second -> (f32) {
+            %v1_half = view.load %values[%e1_b] : view<512xf16> -> f16
+            %v = scalar.extf %v1_half : f16 to f32
+            scf.yield %v : f32
+          } else {
+            scf.yield %zero : f32
+          }
+          // Q.K in llama.cpp ggml_vec_dot_f16_f32 order (AVX512, no FP16): 64 F32
+          // accumulators (j, l) own elements 64s + 16j + l and chain one fma
+          // per 64-element step; then (j0+j1)+(j2+j3) per l, and the 16 lanes
+          // reduce as _mm512_reduce_add_ps (l^8, l^4, l^2, l^1). Every 32-lane
+          // cohort evaluates the same tree, so all lanes hold the same score.
+          %acc_a, %acc_b = scf.for %step = [%c0 to %steps step %c1](%x = %zero : f32, %y = %zero : f32) -> (f32, f32) {
+            %step_base = index.mul %step, %c64 : index
+            %ea0 = index.add %step_base, %cohort_lane : index
+            %ea = index.assume %ea0 [range(%ea0, 0, 479)] : index
+            %eb0 = index.add %ea, %c32 : index
+            %eb = index.assume %eb0 [range(%eb0, 32, 511)] : index
+            %qa_index0 = index.add %element_base, %ea : index
+            %qa_index = index.assume %qa_index0 [range(%qa_index0, 0, 4194303)] : index
+            %qb_index0 = index.add %element_base, %eb : index
+            %qb_index = index.assume %qb_index0 [range(%qb_index0, 0, 4194303)] : index
+            %qa = view.load %queries[%qa_index] : view<[%count]xf32> -> f32
+            %qb = view.load %queries[%qb_index] : view<[%count]xf32> -> f32
+            %ka_half = view.load %keys[%ea] : view<512xf16> -> f16
+            %ka = scalar.extf %ka_half : f16 to f32
+            %kb_half = view.load %keys[%eb] : view<512xf16> -> f16
+            %kb = scalar.extf %kb_half : f16 to f32
+            %x_next = scalar.fmaf %ka, %qa, %x : f32
+            %y_next = scalar.fmaf %kb, %qb, %y : f32
+            scf.yield %x_next, %y_next : f32, f32
+          }
+          // Match the mixed F16-key/F32-query dot product. Pair adjacent
+          // 16-wide accumulators before combining the two halves.
+          %other_a, %valid_a = kernel.subgroup.shuffle<xor> %acc_a, %distance_16, %cohort_width : f32, i32, i32
+          %other_b, %valid_b = kernel.subgroup.shuffle<xor> %acc_b, %distance_16, %cohort_width : f32, i32, i32
+          %lo_sum = scalar.addf %acc_a, %other_a : f32
+          %hi_sum = scalar.addf %acc_b, %other_b : f32
+          %sum_16 = scalar.addf %lo_sum, %hi_sum : f32
+          %partner_8, %valid_8 = kernel.subgroup.shuffle<xor> %sum_16, %distance_8, %cohort_width : f32, i32, i32
+          %sum_8 = scalar.addf %sum_16, %partner_8 : f32
+          %partner_4, %valid_4 = kernel.subgroup.shuffle<xor> %sum_8, %distance_4, %cohort_width : f32, i32, i32
+          %sum_4 = scalar.addf %sum_8, %partner_4 : f32
+          %partner_2, %valid_2 = kernel.subgroup.shuffle<xor> %sum_4, %distance_2, %cohort_width : f32, i32, i32
+          %sum_2 = scalar.addf %sum_4, %partner_2 : f32
+          %partner_1, %valid_1 = kernel.subgroup.shuffle<xor> %sum_2, %distance_1, %cohort_width : f32, i32, i32
+          %score = scalar.addf %sum_2, %partner_1 : f32
+          %v0_half = view.load %values[%lane_b] : view<512xf16> -> f16
+          %v0 = scalar.extf %v0_half : f16 to f32
+          %greater = scalar.cmpf ogt, %score, %m : f32
+          %result_m, %result_s, %result_a0, %result_a1 = scf.if %greater -> (f32, f32, f32, f32) {
+            %delta = scalar.subf %m, %score : f32
+            %ms = func.call @gemma4_expf(%delta) : (f32) -> (f32)
+            %scaled0 = scalar.mulf %a0, %ms : f32
+            %scaled1 = scalar.mulf %a1, %ms : f32
+            %next0 = scalar.fmaf %v0, %one, %scaled0 : f32
+            %next1 = scalar.fmaf %v1, %one, %scaled1 : f32
+            %next_s = scalar.fmaf %s, %ms, %one : f32
+            scf.yield %score, %next_s, %next0, %next1 : f32, f32, f32, f32
+          } else {
+            %delta = scalar.subf %score, %m : f32
+            %vs = func.call @gemma4_expf(%delta) : (f32) -> (f32)
+            %next0 = scalar.fmaf %v0, %vs, %a0 : f32
+            %next1 = scalar.fmaf %v1, %vs, %a1 : f32
+            %next_s = scalar.addf %s, %vs : f32
+            scf.yield %m, %next_s, %next0, %next1 : f32, f32, f32, f32
+          }
+          scf.yield %result_m, %result_s, %result_a0, %result_a1 : f32, f32, f32, f32
+        }
+        %higher = scalar.cmpf ogt, %cm, %pm : f32
+        %new_m = scf.select %higher, %cm, %pm : f32
+        %dp = scalar.subf %pm, %new_m : f32
+        %dc = scalar.subf %cm, %new_m : f32
+        %sp = func.call @gemma4_expf(%dp) : (f32) -> (f32)
+        %sc = func.call @gemma4_expf(%dc) : (f32) -> (f32)
+        %weighted_s = scalar.mulf %cs, %sc : f32
+        %merged_s = scalar.fmaf %ps, %sp, %weighted_s : f32
+        %weighted_v0 = scalar.mulf %cv0, %sc : f32
+        %merged_v0 = scalar.fmaf %pv0, %sp, %weighted_v0 : f32
+        %weighted_v1 = scalar.mulf %cv1, %sc : f32
+        %merged_v1 = scalar.fmaf %pv1, %sp, %weighted_v1 : f32
+        scf.yield %new_m, %merged_s, %merged_v0, %merged_v1 : f32, f32, f32, f32
+      } else {
+        scf.yield %pm, %ps, %pv0, %pv1 : f32, f32, f32, f32
+      }
+      scf.yield %nm, %ns, %nv0, %nv1 : f32, f32, f32, f32
+    }
+    %empty = scalar.cmpf oeq, %s_final, %zero : f32
+    %inverse0 = func.call @gemma4_div_cr(%one, %s_final) : (f32, f32) -> (f32)
+    %inverse = scf.select %empty, %zero, %inverse0 : f32
+    %o0 = scalar.mulf %a0_final, %inverse : f32
+    %oi0_0 = index.add %element_base, %lane : index
+    %oi0 = index.assume %oi0_0 [range(%oi0_0, 0, 4194303)] : index
+    view.store %o0, %outputs[%oi0] : f32, view<[%count]xf32>
+    scf.if %has_second {
+      %o1 = scalar.mulf %a1_final, %inverse : f32
+      %oi1_0 = index.add %element_base, %e1 : index
+      %oi1 = index.assume %oi1_0 [range(%oi1_0, 0, 4194303)] : index
+      view.store %o1, %outputs[%oi1] : f32, view<[%count]xf32>
+    }
+  }
+  kernel.return
+}

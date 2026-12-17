@@ -1,0 +1,535 @@
+// Scalar functions for the b13146 Windows CPU comparison. Preserve
+// intermediate F64 range reduction and explicit rounding to F32.
+
+// exp(x) for x in [-inf, 709]. Values below -700 return zero; F32 consumers
+// underflow long before that bound.
+func.def public inline @gemma4_exp_f64(%x: f64) -> (f64) {
+  %floor = scalar.constant -700.0 : f64
+  %zero = scalar.constant 0.0 : f64
+  %tiny = scalar.cmpf olt, %x, %floor : f64
+  %safe = scf.select %tiny, %zero, %x : f64
+  %inv_ln2 = scalar.constant 1.4426950408889634 : f64
+  %ln2_hi = scalar.constant 0.69314718036912382 : f64
+  %ln2_lo = scalar.constant 1.9082149292705877e-10 : f64
+  %scaled = scalar.mulf %safe, %inv_ln2 : f64
+  %n = scalar.roundevenf %scaled : f64
+  %hi = scalar.mulf %n, %ln2_hi : f64
+  %lo = scalar.mulf %n, %ln2_lo : f64
+  %r0 = scalar.subf %safe, %hi : f64
+  %r = scalar.subf %r0, %lo : f64
+  // Taylor polynomial through r^14 / 14!; |r| <= 0.35.
+  %c14 = scalar.constant 1.1470745597729725e-11 : f64
+  %c13 = scalar.constant 1.6059043836821613e-10 : f64
+  %c12 = scalar.constant 2.08767569878681e-09 : f64
+  %c11 = scalar.constant 2.505210838544172e-08 : f64
+  %c10 = scalar.constant 2.755731922398589e-07 : f64
+  %c9 = scalar.constant 2.7557319223985893e-06 : f64
+  %c8 = scalar.constant 2.48015873015873e-05 : f64
+  %c7 = scalar.constant 0.0001984126984126984 : f64
+  %c6 = scalar.constant 0.001388888888888889 : f64
+  %c5 = scalar.constant 0.008333333333333333 : f64
+  %c4 = scalar.constant 0.041666666666666664 : f64
+  %c3 = scalar.constant 0.16666666666666666 : f64
+  %c2 = scalar.constant 0.5 : f64
+  %c1 = scalar.constant 1.0 : f64
+  %p13 = scalar.fmaf %c14, %r, %c13 : f64
+  %p12 = scalar.fmaf %p13, %r, %c12 : f64
+  %p11 = scalar.fmaf %p12, %r, %c11 : f64
+  %p10 = scalar.fmaf %p11, %r, %c10 : f64
+  %p9 = scalar.fmaf %p10, %r, %c9 : f64
+  %p8 = scalar.fmaf %p9, %r, %c8 : f64
+  %p7 = scalar.fmaf %p8, %r, %c7 : f64
+  %p6 = scalar.fmaf %p7, %r, %c6 : f64
+  %p5 = scalar.fmaf %p6, %r, %c5 : f64
+  %p4 = scalar.fmaf %p5, %r, %c4 : f64
+  %p3 = scalar.fmaf %p4, %r, %c3 : f64
+  %p2 = scalar.fmaf %p3, %r, %c2 : f64
+  %p1 = scalar.fmaf %p2, %r, %c1 : f64
+  %p0 = scalar.fmaf %p1, %r, %c1 : f64
+  %n_i64 = scalar.fptosi %n : f64 to i64
+  %bias = scalar.constant 1023 : i64
+  %shift = scalar.constant 52 : i64
+  %biased = scalar.addi %n_i64, %bias : i64
+  %bits = scalar.shli %biased, %shift : i64
+  %power = scalar.bitcast %bits : i64 to f64
+  %value = scalar.mulf %p0, %power : f64
+  %result = scf.select %tiny, %zero, %value : f64
+  func.return %result : f64
+}
+
+// exp(x) - 1 without cancellation near zero.
+func.def public inline @gemma4_expm1_f64(%x: f64) -> (f64) {
+  %half = scalar.constant 0.5 : f64
+  %one = scalar.constant 1.0 : f64
+  %magnitude = scalar.absf %x : f64
+  %small = scalar.cmpf olt, %magnitude, %half : f64
+  %result = scf.if %small -> (f64) {
+    // x * (1 + x/2 + x^2/6 + ... + x^17/18!)
+    %c17 = scalar.constant 1.5619206968586225e-16 : f64
+    %c16 = scalar.constant 2.8114572543455206e-15 : f64
+    %c15 = scalar.constant 4.779477332387385e-14 : f64
+    %c14 = scalar.constant 7.647163731819816e-13 : f64
+    %c13 = scalar.constant 1.1470745597729725e-11 : f64
+    %c12 = scalar.constant 1.6059043836821613e-10 : f64
+    %c11 = scalar.constant 2.08767569878681e-09 : f64
+    %c10 = scalar.constant 2.505210838544172e-08 : f64
+    %c9 = scalar.constant 2.755731922398589e-07 : f64
+    %c8 = scalar.constant 2.7557319223985893e-06 : f64
+    %c7 = scalar.constant 2.48015873015873e-05 : f64
+    %c6 = scalar.constant 0.0001984126984126984 : f64
+    %c5 = scalar.constant 0.001388888888888889 : f64
+    %c4 = scalar.constant 0.008333333333333333 : f64
+    %c3 = scalar.constant 0.041666666666666664 : f64
+    %c2 = scalar.constant 0.16666666666666666 : f64
+    %c1 = scalar.constant 0.5 : f64
+    %p16 = scalar.fmaf %c17, %x, %c16 : f64
+    %p15 = scalar.fmaf %p16, %x, %c15 : f64
+    %p14 = scalar.fmaf %p15, %x, %c14 : f64
+    %p13 = scalar.fmaf %p14, %x, %c13 : f64
+    %p12 = scalar.fmaf %p13, %x, %c12 : f64
+    %p11 = scalar.fmaf %p12, %x, %c11 : f64
+    %p10 = scalar.fmaf %p11, %x, %c10 : f64
+    %p9 = scalar.fmaf %p10, %x, %c9 : f64
+    %p8 = scalar.fmaf %p9, %x, %c8 : f64
+    %p7 = scalar.fmaf %p8, %x, %c7 : f64
+    %p6 = scalar.fmaf %p7, %x, %c6 : f64
+    %p5 = scalar.fmaf %p6, %x, %c5 : f64
+    %p4 = scalar.fmaf %p5, %x, %c4 : f64
+    %p3 = scalar.fmaf %p4, %x, %c3 : f64
+    %p2 = scalar.fmaf %p3, %x, %c2 : f64
+    %p1 = scalar.fmaf %p2, %x, %c1 : f64
+    %p0 = scalar.fmaf %p1, %x, %one : f64
+    %series = scalar.mulf %p0, %x : f64
+    scf.yield %series : f64
+  } else {
+    %e = func.call @gemma4_exp_f64(%x) : (f64) -> (f64)
+    %m = scalar.subf %e, %one : f64
+    scf.yield %m : f64
+  }
+  func.return %result : f64
+}
+
+// Correctly rounded tanhf.
+func.def public inline @gemma4_tanhf(%x: f32) -> (f32) {
+  %wide = scalar.extf %x : f32 to f64
+  %magnitude = scalar.absf %wide : f64
+  %limit = scalar.constant 22.0 : f64
+  %one = scalar.constant 1.0 : f64
+  %two = scalar.constant 2.0 : f64
+  %saturated = scalar.cmpf ogt, %magnitude, %limit : f64
+  %bounded = scf.select %saturated, %limit, %magnitude : f64
+  %doubled = scalar.mulf %bounded, %two : f64
+  %e = func.call @gemma4_expm1_f64(%doubled) : (f64) -> (f64)
+  %denominator = scalar.addf %e, %two : f64
+  %ratio = scalar.divf %e, %denominator : f64
+  %positive = scf.select %saturated, %one, %ratio : f64
+  %zero = scalar.constant 0.0 : f64
+  %negative_input = scalar.cmpf olt, %wide, %zero : f64
+  %negated = scalar.negf %positive : f64
+  %signed = scf.select %negative_input, %negated, %positive : f64
+  %result = scalar.fptrunc %signed : f64 to f32
+  func.return %result : f32
+}
+
+// Attention exponent with F64 range reduction and one F32 rounding.
+func.def public inline @gemma4_expf(%x: f32) -> (f32) {
+  %xd = scalar.extf %x : f32 to f64
+  %c1_bits = scalar.constant 4636197737785426686 : i64
+  %c1 = scalar.bitcast %c1_bits : i64 to f64
+  %c2_bits = scalar.constant 4577396936549218799 : i64
+  %c2 = scalar.bitcast %c2_bits : i64 to f64
+  %pa_bits = scalar.constant 4595172819793696085 : i64
+  %pa = scalar.bitcast %pa_bits : i64 to f64
+  %pb_bits = scalar.constant 4602678819172646912 : i64
+  %pb = scalar.bitcast %pb_bits : i64 to f64
+  %t = scalar.mulf %xd, %c1 : f64
+  %nf = scalar.roundevenf %t : f64
+  %n = scalar.fptosi %nf : f64 to i64
+  %negn = scalar.negf %nf : f64
+  %r = scalar.fmaf %negn, %c2, %xd : f64
+  %mask = scalar.constant 63 : i64
+  %j = scalar.andi %n, %mask : i64
+  %nj = scalar.subi %n, %j : i64
+  %six = scalar.constant 6 : i64
+  %m = scalar.shrsi %nj, %six : i64
+  %one_i = scalar.constant 1 : i64
+  %zero_i = scalar.constant 0 : i64
+  %sh0 = scalar.constant 0 : i64
+  %jsh0 = scalar.shrui %j, %sh0 : i64
+  %jbit0 = scalar.andi %jsh0, %one_i : i64
+  %jset0 = scalar.cmpi ne, %jbit0, %zero_i : i64
+  %sh1 = scalar.constant 1 : i64
+  %jsh1 = scalar.shrui %j, %sh1 : i64
+  %jbit1 = scalar.andi %jsh1, %one_i : i64
+  %jset1 = scalar.cmpi ne, %jbit1, %zero_i : i64
+  %sh2 = scalar.constant 2 : i64
+  %jsh2 = scalar.shrui %j, %sh2 : i64
+  %jbit2 = scalar.andi %jsh2, %one_i : i64
+  %jset2 = scalar.cmpi ne, %jbit2, %zero_i : i64
+  %sh3 = scalar.constant 3 : i64
+  %jsh3 = scalar.shrui %j, %sh3 : i64
+  %jbit3 = scalar.andi %jsh3, %one_i : i64
+  %jset3 = scalar.cmpi ne, %jbit3, %zero_i : i64
+  %sh4 = scalar.constant 4 : i64
+  %jsh4 = scalar.shrui %j, %sh4 : i64
+  %jbit4 = scalar.andi %jsh4, %one_i : i64
+  %jset4 = scalar.cmpi ne, %jbit4, %zero_i : i64
+  %sh5 = scalar.constant 5 : i64
+  %jsh5 = scalar.shrui %j, %sh5 : i64
+  %jbit5 = scalar.andi %jsh5, %one_i : i64
+  %jset5 = scalar.cmpi ne, %jbit5, %zero_i : i64
+  %tab_l0_0 = scalar.constant 4607182418800017408 : i64
+  %tab_l0_1 = scalar.constant 4607231459784622177 : i64
+  %tab_l0_2 = scalar.constant 4607281034790536564 : i64
+  %tab_l0_3 = scalar.constant 4607331149632871368 : i64
+  %tab_l0_4 = scalar.constant 4607381810190059791 : i64
+  %tab_l0_5 = scalar.constant 4607433022404546978 : i64
+  %tab_l0_6 = scalar.constant 4607484792283487057 : i64
+  %tab_l0_7 = scalar.constant 4607537125899447776 : i64
+  %tab_l0_8 = scalar.constant 4607590029391122811 : i64
+  %tab_l0_9 = scalar.constant 4607643508964051829 : i64
+  %tab_l0_10 = scalar.constant 4607697570891348394 : i64
+  %tab_l0_11 = scalar.constant 4607752221514435798 : i64
+  %tab_l0_12 = scalar.constant 4607807467243790904 : i64
+  %tab_l0_13 = scalar.constant 4607863314559696093 : i64
+  %tab_l0_14 = scalar.constant 4607919770012999393 : i64
+  %tab_l0_15 = scalar.constant 4607976840225882891 : i64
+  %tab_l0_16 = scalar.constant 4608034531892639509 : i64
+  %tab_l0_17 = scalar.constant 4608092851780458239 : i64
+  %tab_l0_18 = scalar.constant 4608151806730217931 : i64
+  %tab_l0_19 = scalar.constant 4608211403657289719 : i64
+  %tab_l0_20 = scalar.constant 4608271649552348194 : i64
+  %tab_l0_21 = scalar.constant 4608332551482191402 : i64
+  %tab_l0_22 = scalar.constant 4608394116590569773 : i64
+  %tab_l0_23 = scalar.constant 4608456352099024080 : i64
+  %tab_l0_24 = scalar.constant 4608519265307732519 : i64
+  %tab_l0_25 = scalar.constant 4608582863596367015 : i64
+  %tab_l0_26 = scalar.constant 4608647154424958850 : i64
+  %tab_l0_27 = scalar.constant 4608712145334773722 : i64
+  %tab_l0_28 = scalar.constant 4608777843949196329 : i64
+  %tab_l0_29 = scalar.constant 4608844257974624584 : i64
+  %tab_l0_30 = scalar.constant 4608911395201373573 : i64
+  %tab_l0_31 = scalar.constant 4608979263504589349 : i64
+  %tab_l0_32 = scalar.constant 4609047870845172685 : i64
+  %tab_l0_33 = scalar.constant 4609117225270712879 : i64
+  %tab_l0_34 = scalar.constant 4609187334916431732 : i64
+  %tab_l0_35 = scalar.constant 4609258208006137801 : i64
+  %tab_l0_36 = scalar.constant 4609329852853191047 : i64
+  %tab_l0_37 = scalar.constant 4609402277861477986 : i64
+  %tab_l0_38 = scalar.constant 4609475491526397459 : i64
+  %tab_l0_39 = scalar.constant 4609549502435857133 : i64
+  %tab_l0_40 = scalar.constant 4609624319271280859 : i64
+  %tab_l0_41 = scalar.constant 4609699950808626998 : i64
+  %tab_l0_42 = scalar.constant 4609776405919417829 : i64
+  %tab_l0_43 = scalar.constant 4609853693571780176 : i64
+  %tab_l0_44 = scalar.constant 4609931822831497360 : i64
+  %tab_l0_45 = scalar.constant 4610010802863072613 : i64
+  %tab_l0_46 = scalar.constant 4610090642930804061 : i64
+  %tab_l0_47 = scalar.constant 4610171352399871423 : i64
+  %tab_l0_48 = scalar.constant 4610252940737434541 : i64
+  %tab_l0_49 = scalar.constant 4610335417513743867 : i64
+  %tab_l0_50 = scalar.constant 4610418792403263047 : i64
+  %tab_l0_51 = scalar.constant 4610503075185803730 : i64
+  %tab_l0_52 = scalar.constant 4610588275747672732 : i64
+  %tab_l0_53 = scalar.constant 4610674404082831691 : i64
+  %tab_l0_54 = scalar.constant 4610761470294069353 : i64
+  %tab_l0_55 = scalar.constant 4610849484594186620 : i64
+  %tab_l0_56 = scalar.constant 4610938457307194503 : i64
+  %tab_l0_57 = scalar.constant 4611028398869525125 : i64
+  %tab_l0_58 = scalar.constant 4611119319831255903 : i64
+  %tab_l0_59 = scalar.constant 4611211230857347062 : i64
+  %tab_l0_60 = scalar.constant 4611304142728892634 : i64
+  %tab_l0_61 = scalar.constant 4611398066344385063 : i64
+  %tab_l0_62 = scalar.constant 4611493012720993600 : i64
+  %tab_l0_63 = scalar.constant 4611588992995856600 : i64
+  %tab_l1_0 = scf.select %jset0, %tab_l0_1, %tab_l0_0 : i64
+  %tab_l1_1 = scf.select %jset0, %tab_l0_3, %tab_l0_2 : i64
+  %tab_l1_2 = scf.select %jset0, %tab_l0_5, %tab_l0_4 : i64
+  %tab_l1_3 = scf.select %jset0, %tab_l0_7, %tab_l0_6 : i64
+  %tab_l1_4 = scf.select %jset0, %tab_l0_9, %tab_l0_8 : i64
+  %tab_l1_5 = scf.select %jset0, %tab_l0_11, %tab_l0_10 : i64
+  %tab_l1_6 = scf.select %jset0, %tab_l0_13, %tab_l0_12 : i64
+  %tab_l1_7 = scf.select %jset0, %tab_l0_15, %tab_l0_14 : i64
+  %tab_l1_8 = scf.select %jset0, %tab_l0_17, %tab_l0_16 : i64
+  %tab_l1_9 = scf.select %jset0, %tab_l0_19, %tab_l0_18 : i64
+  %tab_l1_10 = scf.select %jset0, %tab_l0_21, %tab_l0_20 : i64
+  %tab_l1_11 = scf.select %jset0, %tab_l0_23, %tab_l0_22 : i64
+  %tab_l1_12 = scf.select %jset0, %tab_l0_25, %tab_l0_24 : i64
+  %tab_l1_13 = scf.select %jset0, %tab_l0_27, %tab_l0_26 : i64
+  %tab_l1_14 = scf.select %jset0, %tab_l0_29, %tab_l0_28 : i64
+  %tab_l1_15 = scf.select %jset0, %tab_l0_31, %tab_l0_30 : i64
+  %tab_l1_16 = scf.select %jset0, %tab_l0_33, %tab_l0_32 : i64
+  %tab_l1_17 = scf.select %jset0, %tab_l0_35, %tab_l0_34 : i64
+  %tab_l1_18 = scf.select %jset0, %tab_l0_37, %tab_l0_36 : i64
+  %tab_l1_19 = scf.select %jset0, %tab_l0_39, %tab_l0_38 : i64
+  %tab_l1_20 = scf.select %jset0, %tab_l0_41, %tab_l0_40 : i64
+  %tab_l1_21 = scf.select %jset0, %tab_l0_43, %tab_l0_42 : i64
+  %tab_l1_22 = scf.select %jset0, %tab_l0_45, %tab_l0_44 : i64
+  %tab_l1_23 = scf.select %jset0, %tab_l0_47, %tab_l0_46 : i64
+  %tab_l1_24 = scf.select %jset0, %tab_l0_49, %tab_l0_48 : i64
+  %tab_l1_25 = scf.select %jset0, %tab_l0_51, %tab_l0_50 : i64
+  %tab_l1_26 = scf.select %jset0, %tab_l0_53, %tab_l0_52 : i64
+  %tab_l1_27 = scf.select %jset0, %tab_l0_55, %tab_l0_54 : i64
+  %tab_l1_28 = scf.select %jset0, %tab_l0_57, %tab_l0_56 : i64
+  %tab_l1_29 = scf.select %jset0, %tab_l0_59, %tab_l0_58 : i64
+  %tab_l1_30 = scf.select %jset0, %tab_l0_61, %tab_l0_60 : i64
+  %tab_l1_31 = scf.select %jset0, %tab_l0_63, %tab_l0_62 : i64
+  %tab_l2_0 = scf.select %jset1, %tab_l1_1, %tab_l1_0 : i64
+  %tab_l2_1 = scf.select %jset1, %tab_l1_3, %tab_l1_2 : i64
+  %tab_l2_2 = scf.select %jset1, %tab_l1_5, %tab_l1_4 : i64
+  %tab_l2_3 = scf.select %jset1, %tab_l1_7, %tab_l1_6 : i64
+  %tab_l2_4 = scf.select %jset1, %tab_l1_9, %tab_l1_8 : i64
+  %tab_l2_5 = scf.select %jset1, %tab_l1_11, %tab_l1_10 : i64
+  %tab_l2_6 = scf.select %jset1, %tab_l1_13, %tab_l1_12 : i64
+  %tab_l2_7 = scf.select %jset1, %tab_l1_15, %tab_l1_14 : i64
+  %tab_l2_8 = scf.select %jset1, %tab_l1_17, %tab_l1_16 : i64
+  %tab_l2_9 = scf.select %jset1, %tab_l1_19, %tab_l1_18 : i64
+  %tab_l2_10 = scf.select %jset1, %tab_l1_21, %tab_l1_20 : i64
+  %tab_l2_11 = scf.select %jset1, %tab_l1_23, %tab_l1_22 : i64
+  %tab_l2_12 = scf.select %jset1, %tab_l1_25, %tab_l1_24 : i64
+  %tab_l2_13 = scf.select %jset1, %tab_l1_27, %tab_l1_26 : i64
+  %tab_l2_14 = scf.select %jset1, %tab_l1_29, %tab_l1_28 : i64
+  %tab_l2_15 = scf.select %jset1, %tab_l1_31, %tab_l1_30 : i64
+  %tab_l3_0 = scf.select %jset2, %tab_l2_1, %tab_l2_0 : i64
+  %tab_l3_1 = scf.select %jset2, %tab_l2_3, %tab_l2_2 : i64
+  %tab_l3_2 = scf.select %jset2, %tab_l2_5, %tab_l2_4 : i64
+  %tab_l3_3 = scf.select %jset2, %tab_l2_7, %tab_l2_6 : i64
+  %tab_l3_4 = scf.select %jset2, %tab_l2_9, %tab_l2_8 : i64
+  %tab_l3_5 = scf.select %jset2, %tab_l2_11, %tab_l2_10 : i64
+  %tab_l3_6 = scf.select %jset2, %tab_l2_13, %tab_l2_12 : i64
+  %tab_l3_7 = scf.select %jset2, %tab_l2_15, %tab_l2_14 : i64
+  %tab_l4_0 = scf.select %jset3, %tab_l3_1, %tab_l3_0 : i64
+  %tab_l4_1 = scf.select %jset3, %tab_l3_3, %tab_l3_2 : i64
+  %tab_l4_2 = scf.select %jset3, %tab_l3_5, %tab_l3_4 : i64
+  %tab_l4_3 = scf.select %jset3, %tab_l3_7, %tab_l3_6 : i64
+  %tab_l5_0 = scf.select %jset4, %tab_l4_1, %tab_l4_0 : i64
+  %tab_l5_1 = scf.select %jset4, %tab_l4_3, %tab_l4_2 : i64
+  %tab_l6_0 = scf.select %jset5, %tab_l5_1, %tab_l5_0 : i64
+  %tj = scalar.bitcast %tab_l6_0 : i64 to f64
+  %p = scalar.fmaf %pa, %r, %pb : f64
+  %r2 = scalar.mulf %r, %r : f64
+  %qv = scalar.fmaf %r2, %p, %r : f64
+  %res0 = scalar.fmaf %qv, %tj, %tj : f64
+  %bias = scalar.constant 1023 : i64
+  %shift = scalar.constant 52 : i64
+  %biased = scalar.addi %m, %bias : i64
+  %pbits = scalar.shli %biased, %shift : i64
+  %power = scalar.bitcast %pbits : i64 to f64
+  %res = scalar.mulf %res0, %power : f64
+  %klo = scalar.constant -9600.0 : f64
+  %under = scalar.cmpf olt, %t, %klo : f64
+  %zero = scalar.constant 0.0 : f64
+  %safe = scf.select %under, %zero, %res : f64
+  %result = scalar.fptrunc %safe : f64 to f32
+  func.return %result : f32
+}
+// UCRT sin kernel on the reduced argument: r + r^3 * poly(r^2).
+func.def public inline @gemma4_ucrt_sinpoly(%r: f64) -> (f64) {
+  %s0_b = scalar.constant -4628199217061079723 : i64
+  %s0 = scalar.bitcast %s0_b : i64 to f64
+  %s1_b = scalar.constant 4575957461383581969 : i64
+  %s1 = scalar.bitcast %s1_b : i64 to f64
+  %s2_b = scalar.constant -4671919876300759014 : i64
+  %s2 = scalar.bitcast %s2_b : i64 to f64
+  %s3_b = scalar.constant 4523617214285662004 : i64
+  %s3 = scalar.bitcast %s3_b : i64 to f64
+  %r2 = scalar.mulf %r, %r : f64
+  %p2 = scalar.fmaf %r2, %s3, %s2 : f64
+  %p1 = scalar.fmaf %p2, %r2, %s1 : f64
+  %p0 = scalar.fmaf %p1, %r2, %s0 : f64
+  %r3 = scalar.mulf %r, %r2 : f64
+  %v = scalar.fmaf %p0, %r3, %r : f64
+  func.return %v : f64
+}
+// UCRT cos kernel (fused 1 - r^2/2 head).
+func.def public inline @gemma4_ucrt_cospoly_fused(%r: f64) -> (f64) {
+  %k0_b = scalar.constant 4586165620538955093 : i64
+  %k0 = scalar.bitcast %k0_b : i64 to f64
+  %k1_b = scalar.constant -4659324094485795818 : i64
+  %k1 = scalar.bitcast %k1_b : i64 to f64
+  %k2_b = scalar.constant 4537941361671905305 : i64
+  %k2 = scalar.bitcast %k2_b : i64 to f64
+  %k3_b = scalar.constant -4714566979057836196 : i64
+  %k3 = scalar.bitcast %k3_b : i64 to f64
+  %one = scalar.constant 1.0 : f64
+  %r2 = scalar.mulf %r, %r : f64
+  %nhalf = scalar.constant -0.5 : f64
+  %h = scalar.fmaf %r2, %nhalf, %one : f64
+  %p2 = scalar.fmaf %r2, %k3, %k2 : f64
+  %p1 = scalar.fmaf %p2, %r2, %k1 : f64
+  %p0 = scalar.fmaf %p1, %r2, %k0 : f64
+  %r4 = scalar.mulf %r2, %r2 : f64
+  %v = scalar.fmaf %p0, %r4, %h : f64
+  func.return %v : f64
+}
+// UCRT cos kernel (split 1 - r^2/2 head).
+func.def public inline @gemma4_ucrt_cospoly_split(%r: f64) -> (f64) {
+  %k0_b = scalar.constant 4586165620538955093 : i64
+  %k0 = scalar.bitcast %k0_b : i64 to f64
+  %k1_b = scalar.constant -4659324094485795818 : i64
+  %k1 = scalar.bitcast %k1_b : i64 to f64
+  %k2_b = scalar.constant 4537941361671905305 : i64
+  %k2 = scalar.bitcast %k2_b : i64 to f64
+  %k3_b = scalar.constant -4714566979057836196 : i64
+  %k3 = scalar.bitcast %k3_b : i64 to f64
+  %one = scalar.constant 1.0 : f64
+  %r2 = scalar.mulf %r, %r : f64
+  %half = scalar.constant 0.5 : f64
+  %hm = scalar.mulf %r2, %half : f64
+  %h = scalar.subf %one, %hm : f64
+  %p2 = scalar.fmaf %r2, %k3, %k2 : f64
+  %p1 = scalar.fmaf %p2, %r2, %k1 : f64
+  %p0 = scalar.fmaf %p1, %r2, %k0 : f64
+  %r4 = scalar.mulf %r2, %r2 : f64
+  %v = scalar.fmaf %p0, %r4, %h : f64
+  func.return %v : f64
+}
+// UCRT Cody-Waite reduction for pi/4 < |x| < 2^24: n = trunc(|x|*2/pi + 0.5).
+func.def public inline @gemma4_ucrt_reduce(%ax: f64) -> (i64, f64) {
+  %tpi_b = scalar.constant 4603909380684499075 : i64
+  %tpi = scalar.bitcast %tpi_b : i64 to f64
+  %p1_b = scalar.constant 4609753056924401664 : i64
+  %p1 = scalar.bitcast %p1_b : i64 to f64
+  %p2_b = scalar.constant 4454258360616903473 : i64
+  %p2 = scalar.bitcast %p2_b : i64 to f64
+  %half = scalar.constant 0.5 : f64
+  %s = scalar.fmaf %tpi, %ax, %half : f64
+  %n = scalar.fptosi %s : f64 to i64
+  %nf = scalar.sitofp %n : i64 to f64
+  %negn = scalar.negf %nf : f64
+  %x2 = scalar.fmaf %negn, %p1, %ax : f64
+  %x3 = scalar.mulf %nf, %p2 : f64
+  %r = scalar.subf %x2, %x3 : f64
+  %three = scalar.constant 3 : i64
+  %quadrant = scalar.andi %n, %three : i64
+  func.return %quadrant, %r : i64, f64
+}
+
+// Paired rotation for |theta| < 2^24.
+func.def public inline @gemma4_cos_sin(%theta: f32) -> (f32, f32) {
+  %xd = scalar.extf %theta : f32 to f64
+  %ax = scalar.absf %xd : f64
+  %ib = scalar.bitcast %theta : f32 to i32
+  %absmask = scalar.constant 2147483647 : i32
+  %b = scalar.andi %ib, %absmask : i32
+  %pio4 = scalar.constant 1061752795 : i32
+  %e7 = scalar.constant 1006632960 : i32
+  %e13 = scalar.constant 956301312 : i32
+  %is_big = scalar.cmpi ugt, %b, %pio4 : i32
+  %is_mid = scalar.cmpi uge, %b, %e7 : i32
+  %is_sml = scalar.cmpi uge, %b, %e13 : i32
+  %one = scalar.constant 1.0 : f64
+  %half = scalar.constant 0.5 : f64
+  %sixth_b = scalar.constant 4595172819793696085 : i64
+  %sixth = scalar.bitcast %sixth_b : i64 to f64
+  // small |x| < 2^-7 paths
+  %xx = scalar.mulf %xd, %xd : f64
+  %x3 = scalar.mulf %xx, %xd : f64
+  %nx3 = scalar.negf %x3 : f64
+  %sin_s = scalar.fmaf %nx3, %sixth, %xd : f64
+  %xh = scalar.mulf %xd, %half : f64
+  %nxh = scalar.negf %xh : f64
+  %cos_s = scalar.fmaf %nxh, %xd, %one : f64
+  %sin_tiny = scf.select %is_sml, %sin_s, %xd : f64
+  %cos_tiny = scf.select %is_sml, %cos_s, %one : f64
+  // |x| in [2^-7, pi/4]: polynomial on x directly
+  %sin_m = func.call @gemma4_ucrt_sinpoly(%xd) : (f64) -> (f64)
+  %cos_m = func.call @gemma4_ucrt_cospoly_split(%xd) : (f64) -> (f64)
+  %sin_lo = scf.select %is_mid, %sin_m, %sin_tiny : f64
+  %cos_lo = scf.select %is_mid, %cos_m, %cos_tiny : f64
+  // |x| > pi/4: reduce |x|
+  %quadrant, %r = func.call @gemma4_ucrt_reduce(%ax) : (f64) -> (i64, f64)
+  %sp = func.call @gemma4_ucrt_sinpoly(%r) : (f64) -> (f64)
+  %cf = func.call @gemma4_ucrt_cospoly_fused(%r) : (f64) -> (f64)
+  %cs = func.call @gemma4_ucrt_cospoly_split(%r) : (f64) -> (f64)
+  %one_i = scalar.constant 1 : i64
+  %qodd_i = scalar.andi %quadrant, %one_i : i64
+  %zero_i = scalar.constant 0 : i64
+  %qodd = scalar.cmpi ne, %qodd_i, %zero_i : i64
+  %two_i = scalar.constant 2 : i64
+  %qhi = scalar.cmpi uge, %quadrant, %two_i : i64
+  %q1 = scalar.cmpi eq, %quadrant, %one_i : i64
+  %q2 = scalar.cmpi eq, %quadrant, %two_i : i64
+  // sinf: q even -> sinpoly, odd -> cospoly_fused; negate for q in {2,3}; then sign of x
+  %sv = scf.select %qodd, %cf, %sp : f64
+  %svn = scalar.negf %sv : f64
+  %sv2 = scf.select %qhi, %svn, %sv : f64
+  %zero = scalar.constant 0.0 : f64
+  %xneg = scalar.cmpf olt, %xd, %zero : f64
+  %sv2n = scalar.negf %sv2 : f64
+  %sin_big = scf.select %xneg, %sv2n, %sv2 : f64
+  // cosf: q odd -> sinpoly, even -> cospoly_split; negate for q in {1,2}
+  %cv = scf.select %qodd, %sp, %cs : f64
+  %cvn = scalar.negf %cv : f64
+  %q12 = scalar.ori %q1, %q2 : i1
+  %cos_big = scf.select %q12, %cvn, %cv : f64
+  %sin_value = scf.select %is_big, %sin_big, %sin_lo : f64
+  %cos_value = scf.select %is_big, %cos_big, %cos_lo : f64
+  %cos_result = scalar.fptrunc %cos_value : f64 to f32
+  %sin_result = scalar.fptrunc %sin_value : f64 to f32
+  func.return %cos_result, %sin_result : f32, f32
+}
+
+// Correctly rounded F32 a / b (llama.cpp x86 uses IEEE F32 division; AMDGPU
+// F32 divf lowers to an approximate reciprocal). The F64 quotient is rounded
+// to F32, then the neighbour with the smallest exact residual |a - q*b|
+// (F64 fma of F32 operands) is chosen, ties to even.
+func.def public inline @gemma4_div_cr(%a: f32, %b: f32) -> (f32) {
+  %a64 = scalar.extf %a : f32 to f64
+  %b64 = scalar.extf %b : f32 to f64
+  %q64 = scalar.divf %a64, %b64 : f64
+  %q = scalar.fptrunc %q64 : f64 to f32
+  %qi = scalar.bitcast %q : f32 to i32
+  %one_i = scalar.constant 1 : i32
+  %qli = scalar.subi %qi, %one_i : i32
+  %qhi = scalar.addi %qi, %one_i : i32
+  %ql = scalar.bitcast %qli : i32 to f32
+  %qh = scalar.bitcast %qhi : i32 to f32
+  %q0d = scalar.extf %q : f32 to f64
+  %qld = scalar.extf %ql : f32 to f64
+  %qhd = scalar.extf %qh : f32 to f64
+  %n0 = scalar.negf %q0d : f64
+  %nl = scalar.negf %qld : f64
+  %nh = scalar.negf %qhd : f64
+  %r0 = scalar.fmaf %n0, %b64, %a64 : f64
+  %rl = scalar.fmaf %nl, %b64, %a64 : f64
+  %rh = scalar.fmaf %nh, %b64, %a64 : f64
+  %e0 = scalar.absf %r0 : f64
+  %el = scalar.absf %rl : f64
+  %eh = scalar.absf %rh : f64
+  %l_better = scalar.cmpf olt, %el, %e0 : f64
+  %h_better = scalar.cmpf olt, %eh, %e0 : f64
+  %t1 = scf.select %l_better, %ql, %q : f32
+  %result = scf.select %h_better, %qh, %t1 : f32
+  func.return %result : f32
+}
+
+// Correctly rounded F32 sqrt(x), x > 0: neighbour with smallest |x - q*q|.
+func.def public inline @gemma4_sqrt_cr(%x: f32) -> (f32) {
+  %x64 = scalar.extf %x : f32 to f64
+  %s64 = scalar.sqrtf %x64 : f64
+  %q = scalar.fptrunc %s64 : f64 to f32
+  %qi = scalar.bitcast %q : f32 to i32
+  %one_i = scalar.constant 1 : i32
+  %qli = scalar.subi %qi, %one_i : i32
+  %qhi = scalar.addi %qi, %one_i : i32
+  %ql = scalar.bitcast %qli : i32 to f32
+  %qh = scalar.bitcast %qhi : i32 to f32
+  %q0d = scalar.extf %q : f32 to f64
+  %qld = scalar.extf %ql : f32 to f64
+  %qhd = scalar.extf %qh : f32 to f64
+  %n0 = scalar.negf %q0d : f64
+  %nl = scalar.negf %qld : f64
+  %nh = scalar.negf %qhd : f64
+  %r0 = scalar.fmaf %n0, %q0d, %x64 : f64
+  %rl = scalar.fmaf %nl, %qld, %x64 : f64
+  %rh = scalar.fmaf %nh, %qhd, %x64 : f64
+  %e0 = scalar.absf %r0 : f64
+  %el = scalar.absf %rl : f64
+  %eh = scalar.absf %rh : f64
+  %l_better = scalar.cmpf olt, %el, %e0 : f64
+  %h_better = scalar.cmpf olt, %eh, %e0 : f64
+  %t1 = scf.select %l_better, %ql, %q : f32
+  %result = scf.select %h_better, %qh, %t1 : f32
+  func.return %result : f32
+}
